@@ -89,8 +89,9 @@ defmodule AutoNuke.Operator.SteamFlow do
   # Precalculate power level axis conversion factors:
   @power_levels Turbine.allowed_power_levels()
   @power_level_span (Range.size(@power_levels) - 1) / 2
-  # Ensure that all turbines produce at least 50 kg/min of steam between them.
-  @min_steam 55
+  # Ensure that all turbines produce at least 5.5 power levels' worth of steam
+  # between them.
+  @min_steam 5.5 * Turbine.steam_per_level()
 
   def start_link(opts \\ []) do
     {loops, opts} = Keyword.pop(opts, :loops, :detect)
@@ -347,7 +348,9 @@ defmodule AutoNuke.Operator.SteamFlow do
 
   @impl true
   def handle_info({:steam_flow_control, :backoff}, %State{} = state) do
-    new_flow_control = current_flow_limited_power(state) - 1
+    # Never back off below the turbines' min-level floor (it can't be honoured anyway).
+    floor = @power_levels.first * Enum.count(state.turbines)
+    new_flow_control = max(current_flow_limited_power(state) - 1, floor)
 
     if state.flow_control != new_flow_control do
       Logger.notice(@log_prefix <> "Flow control: Backing off to #{new_flow_control}.")
@@ -606,7 +609,8 @@ defmodule AutoNuke.Operator.SteamFlow do
     current_total = power_levels |> Enum.sum_by(& &1.power_level)
 
     flow_control = flow_control || 9999
-    to_allocate = min(target_total, flow_control) - current_total
+    # Backoff can push flow_control below the turbines' min-level floor; never allocate negative.
+    to_allocate = max(min(target_total, flow_control) - current_total, 0)
 
     new_power_levels = power_levels |> allocate_power(to_allocate)
 

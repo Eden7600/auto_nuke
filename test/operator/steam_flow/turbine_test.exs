@@ -58,7 +58,7 @@ defmodule AutoNuke.Operator.SteamFlow.TurbineTest do
     end
 
     test "returns one level higher than current steam output", %{turbine: turbine} do
-      API.mock_get("STEAM_GEN_0_OUTLET", 40)
+      API.mock_get("STEAM_GEN_0_OUTLET", 2.0)
       API.mock_get("COOLANT_SEC_0_PRESSURE", 60)
       assert Turbine.max_power_level(turbine, false) == 5
     end

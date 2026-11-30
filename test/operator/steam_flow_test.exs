@@ -234,9 +234,9 @@ defmodule AutoNuke.Operator.SteamFlowTest do
       API.mock_get("GENERATOR_2_KW", kw3 = :rand.uniform() * 25000, times: :any)
       API.mock_get("POWER_FROM_TURBINE_KW", 0)
       demand_tracker_mocks(demand_mw: (kw1 + kw2 + kw3) * 3.0 / 1000)
-      API.mock_get("STEAM_GEN_0_OUTLET", 44, times: :any)
-      API.mock_get("STEAM_GEN_1_OUTLET", 60, times: :any)
-      API.mock_get("STEAM_GEN_2_OUTLET", 46, times: :any)
+      API.mock_get("STEAM_GEN_0_OUTLET", 2.2, times: :any)
+      API.mock_get("STEAM_GEN_1_OUTLET", 3.0, times: :any)
+      API.mock_get("STEAM_GEN_2_OUTLET", 2.3, times: :any)
       API.mock_get("COOLANT_SEC_0_PRESSURE", 60, times: :any)
       API.mock_get("COOLANT_SEC_1_PRESSURE", 60, times: :any)
       API.mock_get("COOLANT_SEC_2_PRESSURE", 60, times: :any)
@@ -401,9 +401,9 @@ defmodule AutoNuke.Operator.SteamFlowTest do
       API.mock_get("GENERATOR_2_KW", kw3 = :rand.uniform() * 25000, times: :any)
       API.mock_get("POWER_FROM_TURBINE_KW", 0)
       demand_tracker_mocks(demand_mw: (kw1 + kw2 + kw3) * 2.0 / 1000)
-      API.mock_get("STEAM_GEN_0_OUTLET", 44, times: :any)
-      API.mock_get("STEAM_GEN_1_OUTLET", 60, times: :any)
-      API.mock_get("STEAM_GEN_2_OUTLET", 46, times: :any)
+      API.mock_get("STEAM_GEN_0_OUTLET", 2.2, times: :any)
+      API.mock_get("STEAM_GEN_1_OUTLET", 3.0, times: :any)
+      API.mock_get("STEAM_GEN_2_OUTLET", 2.3, times: :any)
       API.mock_get("COOLANT_SEC_0_PRESSURE", 60, times: :any)
       API.mock_get("COOLANT_SEC_1_PRESSURE", 60, times: :any)
       API.mock_get("COOLANT_SEC_2_PRESSURE", 60, times: :any)
@@ -489,8 +489,8 @@ defmodule AutoNuke.Operator.SteamFlowTest do
       API.mock_get("GENERATOR_1_KW", kw2 = :rand.uniform() * 25000, times: :any)
       API.mock_get("POWER_FROM_TURBINE_KW", 0)
       demand_tracker_mocks(demand_mw: (kw1 + kw2) * 2.0 / 1000)
-      API.mock_get("STEAM_GEN_0_OUTLET", 34, times: :any)
-      API.mock_get("STEAM_GEN_1_OUTLET", 75, times: :any)
+      API.mock_get("STEAM_GEN_0_OUTLET", 1.7, times: :any)
+      API.mock_get("STEAM_GEN_1_OUTLET", 3.75, times: :any)
       API.mock_get("COOLANT_SEC_0_PRESSURE", 60, times: :any)
       API.mock_get("COOLANT_SEC_1_PRESSURE", 60, times: :any)
 
@@ -565,7 +565,7 @@ defmodule AutoNuke.Operator.SteamFlowTest do
       API.mock_get("GENERATOR_2_KW", kw3 = :rand.uniform() * 25000, times: :any)
       API.mock_get("POWER_FROM_TURBINE_KW", 0)
       demand_tracker_mocks(demand_mw: kw3 * 2.0 / 1000)
-      API.mock_get("STEAM_GEN_2_OUTLET", 46, times: :any)
+      API.mock_get("STEAM_GEN_2_OUTLET", 2.3, times: :any)
       API.mock_get("COOLANT_SEC_2_PRESSURE", 60, times: :any)
 
       turbine_mocks()
@@ -650,6 +650,29 @@ defmodule AutoNuke.Operator.SteamFlowTest do
       send(pid, {:tick, Enum.random(@tick)})
 
       assert total_power(pid) == 7
+    end
+
+    test "backoff stops at the minimum power floor" do
+      pid =
+        start_steam_flow(
+          turbine1: false,
+          turbine2: false,
+          turbine3: [power_level: 2, pressure: TurbineFactory.random_pressure()]
+        )
+
+      # Repeated backoffs at the min power level of 2 must not sink below it:
+      send(pid, {:steam_flow_control, :backoff})
+      send(pid, {:steam_flow_control, :backoff})
+      assert state(pid).flow_control == 2
+
+      API.mock_get("GENERATOR_2_KW", kw = :rand.uniform() * 25000, times: :any)
+      API.mock_get("POWER_FROM_TURBINE_KW", 0)
+      demand_tracker_mocks(demand_mw: kw / 1000)
+      turbine_mocks()
+
+      send(pid, {:tick, Enum.random(@tick)})
+
+      assert total_power(pid) == 2
     end
 
   end

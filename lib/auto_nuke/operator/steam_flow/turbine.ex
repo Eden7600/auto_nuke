@@ -27,6 +27,11 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
   # Allowed power levels:
   @power_levels 2..100
   def allowed_power_levels, do: @power_levels
+  # STEAM_GEN_n_OUTLET per power level (MSCV %).  The game caps each SG's
+  # steam line at 50 u/cycle with every valve open, nominal 33 at ~66% MSCV
+  # (DistribucionInternaDeFluidos.cs caudalVaporDisenoGV) — not the old 10/level.
+  @steam_per_level 0.5
+  def steam_per_level, do: @steam_per_level
   # Keep pressure under 65 bar when at low power.
   @max_pressure 65
   # Every 2 bar above 65 bar = +1 max steam we can pull immediately.
@@ -36,9 +41,9 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
   @min_pressure 55
   # If pressure is below 50 bar, start backing off power.
   @critical_pressure 50
-  # To avoid excessive flapping, if we're within 3 kg/min 
+  # To avoid excessive flapping, if we're within 0.3 power levels' worth
   # of min steam flow, disallow bypass decreases.
-  @steam_lock_zone 3
+  @steam_lock_zone 0.3 * @steam_per_level
   # Allow power levels beyond pump capacity at a rate
   # of one level per 20 hL of water volume beyond 100 hL.
   defp boost_limit(water_hl), do: ((water_hl - 10000) / 2000) |> floor()
@@ -139,7 +144,7 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
     steam_level =
       steam_gen
       |> SteamGen.get_outlet()
-      |> Kernel./(10)
+      |> Kernel./(@steam_per_level)
       |> round()
 
     pressure = SteamGen.get_pressure(steam_gen)
@@ -179,7 +184,7 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
   def get_generated_power(%Turbine{loop: loop}), do: Generator.get_power_kw(loop)
 
   def steam_via_bypass(%Turbine{power_level: power_level, steam: steam}),
-    do: steam - power_level * 10
+    do: steam - power_level * @steam_per_level
 
   # Guess where pressure will be in `from_now` ticks.
   def guess_future_pressure(%Turbine{pressure_history: history}) do

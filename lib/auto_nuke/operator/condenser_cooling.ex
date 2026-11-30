@@ -228,11 +228,32 @@ defmodule AutoNuke.Operator.CondenserCooling do
 
   # As total steam output increases, we need to allow more leeway.
   defp get_violation_threshold do
-    over_ambient = 5 + get_total_steam() / 50
+    # +0.2°C leeway per power level of steam (was /50 at the old 10-per-level scale).
+    over_basin = 5 + get_total_steam() / AutoNuke.Operator.SteamFlow.Turbine.steam_per_level() / 5
 
-    (over_ambient + get_ambient())
+    (over_basin + basin_temperature(get_ambient()))
     # Never exceed 40°C, though.
     |> min(40)
+  end
+
+  # The condenser can't cool below the cooling-tower basin, which tracks
+  # ambient wet-bulb, not ambient itself (CEfectosClima.CalcularObjetivoPileta).
+  # shortcut: ignores the game's wind/rain cooling (≤1.5°C), so the threshold
+  # errs high; add it if WEATHER_FORECAST_JSON wind proves to matter.
+  @basin_neutral 20.0
+  def basin_temperature(ambient) do
+    (@basin_neutral + 0.4 * (wet_bulb(ambient) - wet_bulb(@basin_neutral)))
+    |> max(8.0)
+    |> min(30.0)
+  end
+
+  # Stull's wet-bulb approximation at the game's fixed 80% relative humidity.
+  defp wet_bulb(t) do
+    h = 80.0
+
+    t * :math.atan(0.151977 * :math.sqrt(h + 8.313659)) + :math.atan(t + h) -
+      :math.atan(h - 1.676331) + 0.00391838 * :math.pow(h, 1.5) * :math.atan(0.023101 * h) -
+      4.686035
   end
 
   @steam_gens API.SteamGen.all()
