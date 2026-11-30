@@ -37,6 +37,9 @@ defmodule AutoNuke.Tui.Data do
   defp fetch_all do
     %{
       time: safe(fn -> API.Misc.get_time_stamp() |> AutoNuke.Time.timestamp_to_string() end),
+      # Raw game timestamp (minutes) — the dashboard integrates session
+      # energy/uptime over it. Memoized with the formatted read above.
+      time_ts: safe(fn -> API.Misc.get_time_stamp() end),
       sim_speed: safe(fn -> API.get_integer("GAME_SIM_SPEED") end),
       power: power(),
       core: core(),
@@ -144,8 +147,8 @@ defmodule AutoNuke.Tui.Data do
     []
     |> add_issue("MELTDOWN IMMINENT", fn -> API.get_boolean("CORE_IMMINENT_FUSION") end)
     |> add_issue("Alarms active", fn -> flagged?("ALARMS_ACTIVE") end)
-    |> add_issue("Rods deformed", fn -> flagged?("RODS_DEFORMED") end)
-    |> add_issue("Rods misaligned", fn -> API.get_string("RODS_ALIGNED") not in ["-1", "True"] end)
+    # (No rod deformed/aligned checks: the game hard-codes RODS_DEFORMED to
+    # "" and RODS_ALIGNED to -1 — WebServer.cs:753, 760 — so they can't fire.)
     |> add_issue("Condenser pump overload", fn ->
       API.get_boolean("CONDENSER_CIRCULATION_PUMP_OVERLOAD_STATUS")
     end)
@@ -155,14 +158,17 @@ defmodule AutoNuke.Tui.Data do
     |> add_issue("Em. generator 2 maintenance", fn ->
       API.get_boolean("EMERGENCY_GENERATOR_2_MAINTENANCE_NEEDED")
     end)
-    # Xenon over the ceiling means a wave is in progress; high iodine
-    # production means the next one is being scheduled (it converts to
-    # xenon 6 game-hours later). Same thresholds XenonGuard warns on.
+    # Same thresholds XenonGuard warns on: xenon over the ceiling is a wave
+    # in progress; iodine on hand that will carry it over is the next one
+    # (it converts within hours — see AutoNuke.CoreModel).
     |> add_issue("Xenon wave in progress", fn ->
       API.get_float("CORE_XENON_CUMULATIVE") > Op.XenonGuard.xenon_ceiling()
     end)
-    |> add_issue("Iodine production high", fn ->
-      API.get_float("CORE_IODINE_GENERATION") > Op.XenonGuard.iodine_limit()
+    |> add_issue("Xenon building", fn ->
+      Op.XenonGuard.committed(
+        API.get_float("CORE_XENON_CUMULATIVE"),
+        API.get_float("CORE_IODINE_CUMULATIVE")
+      ) > Op.XenonGuard.xenon_ceiling()
     end)
     |> Enum.reverse()
     |> Kernel.++(safe_list(&panel_issues/0))
@@ -211,6 +217,7 @@ defmodule AutoNuke.Tui.Data do
   def empty do
     %{
       time: :err,
+      time_ts: :err,
       sim_speed: :err,
       power: %{gen_kw: :err, demand_mw: :err, supply: :err},
       core: %{
@@ -221,7 +228,8 @@ defmodule AutoNuke.Tui.Data do
         fill: :err,
         xenon: :err,
         iodine: :err,
-        iodine_gen: :err
+        iodine_gen: :err,
+        advanced?: :err
       },
       pzr: %{temp: :err, pressure: :err, heaters: :err},
       loops:
@@ -288,7 +296,9 @@ defmodule AutoNuke.Tui.Data do
       fill: safe(fn -> API.Vessels.get_fill_gauge(@core_vessel) end),
       xenon: safe(fn -> API.get_float("CORE_XENON_CUMULATIVE") end),
       iodine: safe(fn -> API.get_float("CORE_IODINE_CUMULATIVE") end),
-      iodine_gen: safe(fn -> API.get_float("CORE_IODINE_GENERATION") end)
+      iodine_gen: safe(fn -> API.get_float("CORE_IODINE_GENERATION") end),
+      # Advanced runs a different core model (AutoNuke.CoreModel).
+      advanced?: safe(fn -> API.Misc.advanced?() end)
     }
   end
 
@@ -376,6 +386,10 @@ defmodule AutoNuke.Tui.Data do
   situations, and the maintenance summary's per-element attention list.
 
   Fetched on its own (slower) cadence — the payload is large.
+
+  The game build of 2026-11-25 has no AO_AGENT_DIAGNOSTICS_JSON key (404,
+  absent from its WebServer.cs); `safe/1` turns that into an error result.
+  Kept in case the feed returns.
   """
   def diagnostics do
     safe(fn ->

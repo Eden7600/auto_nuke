@@ -697,6 +697,9 @@ defmodule Mix.Tasks.AutoNuke.Meltdown do
     stand_down(Op.PCSTFill, "PCST Fill Operator")
     stand_down(Op.CondenserFill, "Condenser Fill Operator")
 
+    # This one would spray and vent the very pressure we're building.
+    stand_down(Op.Pressurizer, "Pressurizer Operator")
+
     # Helpful at first — then the vessels come up to pressure and the
     # pumps start cooking themselves against it.
     UI.set("Freight Pumps", "ALL ON")

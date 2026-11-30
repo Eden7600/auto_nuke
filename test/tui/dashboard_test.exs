@@ -18,7 +18,9 @@ defmodule AutoNuke.Tui.DashboardTest do
       drills: %{cursor: 0, input: nil, flash: nil},
       history: %{core_temp: [], net_mw: [], sg_pressure: [], rods: [], xenon: []},
       diag: %{data: :err, fetched_at: nil, fetching_since: nil},
-      health_scroll: 0
+      health_scroll: 0,
+      anim: 0,
+      session: nil
     }
   end
 
@@ -38,7 +40,7 @@ defmodule AutoNuke.Tui.DashboardTest do
     assert frame =~ "AUTONUKE"
     assert frame =~ "OFFLINE"
     assert frame =~ "CORE"
-    assert frame =~ "LOOPS"
+    assert frame =~ "PLANT"
     assert frame =~ "OPERATORS"
     assert frame =~ "TANKS"
     # Unreadable values render as placeholders, not crashes:

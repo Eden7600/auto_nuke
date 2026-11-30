@@ -106,6 +106,32 @@ defmodule AutoNuke.Tui.Canvas do
     |> then(fn {acc, _} -> acc |> Enum.reverse() |> Enum.join() end)
   end
 
+  @bar_eighths ~w(▏ ▎ ▍ ▌ ▋ ▊ ▉)
+
+  @doc """
+  Render `value` out of `max` as a horizontal bar gauge of `width` cells,
+  with eighth-block resolution (`██▋░░`). Non-numeric values render as an
+  empty track.
+  """
+  def bar(value, max, width) when is_number(value) and is_number(max) and max > 0 do
+    ratio = value / max
+    cells = ratio |> min(1.0) |> max(0.0) |> Kernel.*(width)
+    full = trunc(cells)
+    eighths = round((cells - full) * 8)
+
+    {full, partial} =
+      case eighths do
+        8 -> {full + 1, ""}
+        0 -> {full, ""}
+        e -> {full, Enum.at(@bar_eighths, e - 1)}
+      end
+
+    filled = String.duplicate("█", full) <> partial
+    filled <> String.duplicate("░", max(width - String.length(filled), 0))
+  end
+
+  def bar(_value, _max, width), do: String.duplicate("┄", width)
+
   @spark_blocks ~w(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
 
   @doc """

@@ -32,6 +32,7 @@ defmodule AutoNuke.Operator.Handoff do
     Op.BoronLevel,
     Op.CondenserFill,
     Op.CondenserCooling,
+    Op.Pressurizer,
     Op.EmergencyPower,
     Op.ResistorBanks,
     Op.XenonGuard

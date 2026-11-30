@@ -2,7 +2,8 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTracker do
   require Logger
 
   @enforce_keys [:timestamp, :demand_kwh, :supplied_kwh, :supply_per_second]
-  defstruct(@enforce_keys ++ [recent_rate: nil])
+  # `situation` is the last situation logged by log_situation/1.
+  defstruct(@enforce_keys ++ [recent_rate: nil, situation: nil])
   alias __MODULE__, as: DT
 
   alias AutoNuke.API
@@ -45,15 +46,75 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTracker do
     }
   end
 
+  @doc """
+  The supply/demand ratio to aim for right now, and its deadzone.
+  Pure — called several times a tick (control and display), so it never
+  logs; log_situation/1 reports changes once per tick.
+  """
   def target_and_deadzone(%DT{} = dt) do
+    %{target: target, deadzone: deadzone} = plan(dt)
+    {target, deadzone}
+  end
+
+  @doc """
+  Log where we stand against this hour's energy budget — only when that
+  changes, not every tick. "Behind" means the hour's delivered energy is
+  short of 95% of demand at the current pace, even if supply meets demand
+  right now.
+  """
+  def log_situation(%DT{} = dt) do
+    plan = plan(dt)
+    situation = {plan.kind, plan.capped_from != nil}
+
+    if situation != dt.situation do
+      describe_situation(plan, dt.demand_kwh)
+    end
+
+    %DT{dt | situation: situation}
+  end
+
+  defp describe_situation(%{kind: :behind} = plan, demand) do
+    Logger.warning([
+      @log_prefix,
+      "Behind this hour's energy budget: need ",
+      format_kw(plan.lower_ratio * demand),
+      " for the rest of the hour, pushing to ",
+      format_kw(plan.pushed * demand),
+      "."
+      | capped_note(plan)
+    ])
+  end
+
+  defp describe_situation(%{kind: :ahead} = plan, demand) do
+    Logger.warning([
+      @log_prefix,
+      "Ahead of this hour's energy budget: maximum is ",
+      format_kw(plan.upper_ratio * demand),
+      " for the rest of the hour, pushing to ",
+      format_kw(plan.pushed * demand),
+      "."
+      | capped_note(plan)
+    ])
+  end
+
+  defp describe_situation(%{kind: :on_budget} = plan, _demand) do
+    Logger.notice([@log_prefix, "On this hour's energy budget." | capped_note(plan)])
+  end
+
+  defp capped_note(%{capped_from: nil}), do: []
+
+  defp capped_note(%{capped_from: from, target: to}),
+    do: [" Resistors enabled: hard-capped from #{round(from * 100)}% to #{round(to * 100)}%."]
+
+  defp plan(%DT{} = dt) do
     case API.Power.get_active_resistor_kw() > 0 do
       true -> @resistor_targets
       false -> @standard_targets
     end
-    |> target_and_deadzone(dt)
+    |> plan(dt)
   end
 
-  defp target_and_deadzone(
+  defp plan(
          %{min: min_supply, max: max_supply, ideal: ideal, hard_cap: hard_cap},
          %DT{timestamp: ts, supplied_kwh: supply, demand_kwh: demand}
        ) do
@@ -71,65 +132,41 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTracker do
     lower_ratio = lower_kw / demand
     upper_ratio = upper_kw / demand
 
-    target =
-      if lower_ratio <= ideal && upper_ratio >= ideal do
-        ideal
-      else
-        push_into_range(ideal, lower_ratio, upper_ratio, demand)
+    {kind, pushed} =
+      cond do
+        ideal < lower_ratio -> {:behind, push_into_range(ideal, lower_ratio, upper_ratio)}
+        ideal > upper_ratio -> {:ahead, push_into_range(ideal, lower_ratio, upper_ratio)}
+        true -> {:on_budget, ideal}
       end
 
-    target =
-      if target > hard_cap do
-        Logger.warning(
-          "Resistors enabled: Hard-capped from #{round(target * 100)}% to #{round(hard_cap * 100)}%."
-        )
-
-        hard_cap
-      else
-        target
-      end
+    {target, capped_from} =
+      if pushed > hard_cap, do: {hard_cap, pushed}, else: {pushed, nil}
 
     upper_deadzone = (upper_ratio - target) |> clamp_deadzone()
     lower_deadzone = (target - lower_ratio) |> clamp_deadzone()
 
-    {target, {upper_deadzone, lower_deadzone}}
+    %{
+      target: target,
+      deadzone: {upper_deadzone, lower_deadzone},
+      kind: kind,
+      pushed: pushed,
+      capped_from: capped_from,
+      lower_ratio: lower_ratio,
+      upper_ratio: upper_ratio
+    }
   end
 
   defp clamp_deadzone(dz) when dz > @max_deadzone, do: @max_deadzone
   defp clamp_deadzone(dz) when dz < @min_deadzone, do: @min_deadzone
   defp clamp_deadzone(dz), do: dz
 
-  defp push_into_range(ideal, lower, upper, demand) when ideal < lower do
-    # Push 10% above lower, or halfway into the range, whichever is less.
-    target = lower + min(0.1, (upper - lower) / 2)
+  # Push 10% above lower, or halfway into the range, whichever is less.
+  defp push_into_range(ideal, lower, upper) when ideal < lower,
+    do: lower + min(0.1, (upper - lower) / 2)
 
-    Logger.warning([
-      @log_prefix,
-      "Not enough power: Minimum is ",
-      format_kw(lower * demand),
-      ", pushing to ",
-      format_kw(target * demand),
-      "."
-    ])
-
-    target
-  end
-
-  defp push_into_range(ideal, lower, upper, demand) when ideal > upper do
-    # Push 10% below upper, or halfway into the range, whichever is less.
-    target = upper - min(0.1, (upper - lower) / 2)
-
-    Logger.warning([
-      @log_prefix,
-      "Too much power: Maximum is ",
-      format_kw(upper * demand),
-      ", pushing to ",
-      format_kw(target * demand),
-      "."
-    ])
-
-    target
-  end
+  # Push 10% below upper, or halfway into the range, whichever is less.
+  defp push_into_range(ideal, lower, upper) when ideal > upper,
+    do: upper - min(0.1, (upper - lower) / 2)
 
   def current_ratio(%DT{demand_kwh: demand}, supply), do: supply / demand
 

@@ -38,16 +38,23 @@ defmodule Mix.Tasks.AutoNuke.Loop.Start do
     UI.Operators.resistor_banks_hold({Op.ResistorBanks, remote_node})
 
     capacity = Startup.enable_resistor_bank()
-    Startup.start_secondary_circulation([loop])
 
-    # Idle after a loop.stop (or freshly supervisor-restarted) — stopping
-    # it is best-effort; the loop intent keeps it out of the way anyway.
+    # The loop is now expected to start: fill operators tend it from
+    # here, the control operators adopt it on add_loop below.
+    AutoNuke.LoopIntent.set_starting(loop, {AutoNuke.LoopIntent, remote_node})
+
+    # Restart SecondaryFill so it re-reads the loop hardware — after a
+    # loop.stop (or a supervisor restart against missing hardware) its
+    # state is stale. Best-effort: the supervisor brings it back fresh,
+    # and it must be standing by before the drain shuts and feedwater
+    # starts moving in start_secondary_circulation.
     try do
       Op.SecondaryFill.stop({loop, remote_node})
     catch
       :exit, _ -> :ok
     end
 
+    Startup.start_secondary_circulation([loop])
     Startup.start_primary_circulation([loop], nil)
     Startup.start_turbine([loop])
 

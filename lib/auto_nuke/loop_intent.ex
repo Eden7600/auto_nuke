@@ -14,6 +14,11 @@ defmodule AutoNuke.LoopIntent do
   operators leave unknown loops alone. All calls tolerate the registry
   not running at all (legacy task VMs): writes report `:not_running` and
   reads fall back to "no opinion".
+
+  A `:starting` loop is mid-way into service: a start task has claimed
+  it, so the fill operators (which only stand down on `:stopped`) tend
+  it already, while the control operators (which only adopt on
+  `:active`) leave it alone until the task formally adds it.
   """
 
   use GenServer
@@ -28,10 +33,13 @@ defmodule AutoNuke.LoopIntent do
   def set_active(loop, server \\ __MODULE__) when loop in @loops,
     do: set_intent(server, loop, :active)
 
+  def set_starting(loop, server \\ __MODULE__) when loop in @loops,
+    do: set_intent(server, loop, :starting)
+
   def set_stopped(loop, server \\ __MODULE__) when loop in @loops,
     do: set_intent(server, loop, :stopped)
 
-  @doc "Known intents, as a map of loop => :active | :stopped."
+  @doc "Known intents, as a map of loop => :active | :starting | :stopped."
   def intents(server \\ __MODULE__) do
     GenServer.call(server, :intents)
   catch

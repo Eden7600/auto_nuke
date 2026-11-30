@@ -55,6 +55,17 @@ defmodule AutoNuke.Smoother do
     (last - first) / scale_factor
   end
 
+  # Average change per sample over the data actually held — unlike
+  # rate_of_change/1, a partial window is not extrapolated to a full
+  # one, so early samples can't exaggerate the rate.
+  def average_rate(%Smoother{size: size}) when size < 2, do: 0.0
+
+  def average_rate(%Smoother{data: data, size: size}) do
+    {:value, first} = :queue.peek(data)
+    {:value, last} = :queue.peek_r(data)
+    (last - first) / (size - 1)
+  end
+
   # Guess where reading will be in `from_now` ticks.
   def extrapolate(%Smoother{data: data, size: size}, from_now) when size > 0 do
     # Last data point will be X = 0

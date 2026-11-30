@@ -62,6 +62,15 @@ defmodule AutoNuke.ControlAxis do
     end
   end
 
+  @doc """
+  Retune kp/ki in place (gain scheduling). Safe mid-run: PIDControl keeps
+  its integral in output units, so a new ki doesn't kick the output; a
+  new kp shifts it by Δkp × error.
+  """
+  def set_gains(%ControlAxis{pidc: %PIDControl{config: config} = pidc} = axis, kp, ki) do
+    %ControlAxis{axis | pidc: %PIDControl{pidc | config: %{config | kp: kp, ki: ki}}}
+  end
+
   def clamp(%ControlAxis{pidc: %PIDControl{} = pidc} = axis, new_output, new_value \\ nil) do
     p = pidc.config.kp * (pidc.e0 || 0.0)
     i = new_output - p

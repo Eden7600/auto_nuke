@@ -24,7 +24,8 @@ defmodule Mix.Tasks.AutoNuke.Shutdown do
     vacuum_tank: {Op.VacuumTank, "Vacuum Tank Operator"},
     condenser_cooling: {Op.CondenserCooling, "Condenser Cooling Operator"},
     boron_level: {Op.BoronLevel, "Boron Level Operator"},
-    resistor_banks: {Op.ResistorBanks, "Resistor Banks Operator"}
+    resistor_banks: {Op.ResistorBanks, "Resistor Banks Operator"},
+    pressurizer: {Op.Pressurizer, "Pressurizer Operator"}
   }
 
   def run([]) do
@@ -60,10 +61,15 @@ defmodule Mix.Tasks.AutoNuke.Shutdown do
     dump_steam_generator_pressure(node)
 
     wait_core_cooldown()
+
+    # The pressurizer operator would fight the vent and spray we're
+    # about to open to depressurise.
+    disable_remotes(node, [:pressurizer])
     stop_pressurizer()
 
     disable_remotes(node, [:condenser_cooling])
     stop_all_pumps()
+    isolate_all_loops()
     disable_resistor_banks()
   end
 
@@ -237,9 +243,18 @@ defmodule Mix.Tasks.AutoNuke.Shutdown do
     UI.console("Steam Generator")
 
     @steam_gens
-    |> Enum.map(& &1.drain_valve)
-    |> UI.Valves.bulk_open()
+    |> Enum.each(fn steam_gen ->
+      UI.set_wait(
+        "Pressure Relief Vent 0#{steam_gen.loop}",
+        "OPEN",
+        fn -> SteamGen.get_vent_open?(steam_gen) end,
+        fn -> SteamGen.set_vent_open(steam_gen, true) end
+      )
+    end)
 
+    # Cool down BEFORE draining — an empty steam generator has no water
+    # left to read a temperature from (and one that IS already empty
+    # counts as cool).
     @steam_gens
     |> Enum.each(fn steam_gen ->
       temp = SteamGen.get_temperature(steam_gen)
@@ -248,17 +263,7 @@ defmodule Mix.Tasks.AutoNuke.Shutdown do
         config: UI.ProgressBar.Config.target(max(temp, 100), 60, "°C", 1),
         label: "Temperature",
         current_fn: fn -> SteamGen.get_temperature(steam_gen) end,
-        done_fn: &(&1 <= 60)
-      )
-    end)
-
-    @steam_gens
-    |> Enum.each(fn steam_gen ->
-      UI.set_wait(
-        "Pressure Relief Vent 0#{steam_gen.loop}",
-        "OPEN",
-        fn -> SteamGen.get_vent_open?(steam_gen) end,
-        fn -> SteamGen.set_vent_open(steam_gen, true) end
+        done_fn: &(&1 <= 60 || SteamGen.dry?(steam_gen))
       )
     end)
 
@@ -282,9 +287,18 @@ defmodule Mix.Tasks.AutoNuke.Shutdown do
       )
     end)
 
+    # Cold and depressurised — only now do the drains open, and since
+    # the plant is going offline they STAY open.  That means the fill
+    # operators must stand down and the feedwater must stop now, or
+    # they'd pump the secondary inventory out of the drains.
     @steam_gens
     |> Enum.map(& &1.drain_valve)
-    |> UI.Valves.bulk_close()
+    |> UI.Valves.bulk_open()
+
+    @loops
+    |> Enum.each(&AutoNuke.LoopIntent.set_stopped(&1, {AutoNuke.LoopIntent, node}))
+
+    @secondary_pumps |> Enum.each(&UI.Pumps.stop/1)
   end
 
   defp stop_vacuum_pump do
@@ -364,6 +378,19 @@ defmodule Mix.Tasks.AutoNuke.Shutdown do
 
     UI.console("Condenser")
     @condenser_cooling |> UI.Pumps.stop()
+  end
+
+  # No loop is in service anymore: their isolation valves close, always.
+  defp isolate_all_loops do
+    UI.console("Coolant System")
+
+    @loops
+    |> Enum.flat_map(&API.Valves.loop_isolation_valves/1)
+    |> Enum.filter(&(API.Valves.get_open_percent(&1) > 0))
+    |> case do
+      [] -> UI.success("All loop isolation valves are closed.")
+      open -> UI.Valves.bulk_close(open)
+    end
   end
 
   def disable_resistor_banks do

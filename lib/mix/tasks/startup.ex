@@ -10,8 +10,12 @@ defmodule Mix.Tasks.AutoNuke.Startup do
   alias AutoNuke.TaskUI, as: UI
   alias AutoNuke.Operator, as: Op
 
-  # Target PPM for boron injection:
-  @boron_target 3300
+  # Target PPM for boron pre-dosing.  On Advanced, pre-dose straight to the
+  # wear-neutral 1000 ppm that BoronLevel's :trim strategy homes on (boron
+  # doesn't touch xenon there — see AutoNuke.CoreModel).  Elsewhere boron
+  # fights xenon, so start heavier for BoronLevel's :boron_heavy strategy.
+  @boron_target_advanced 1000
+  @boron_target_simplified 2400
   # How carefully to inject boron (higher = more):
   @boron_easing 3
   # At easing of 3, we start slowing down when boron PPM is
@@ -29,8 +33,16 @@ defmodule Mix.Tasks.AutoNuke.Startup do
   # Once that's done, SteamFlow will take over MSCV and bypass control.
   @startup_mscv 10
 
-  # Start primary pumps at this speed:
-  @startup_primary_speed Op.PrimaryPumps.speed_range().first
+  # The steam generators fill from the condenser, and starting from dry
+  # steam generators (their drains are open while the plant is offline)
+  # pulls tens of thousands of litres of feedwater before any steam
+  # comes back around.  With less than this on board, that first fill
+  # would suck the condenser dry:
+  @condenser_min_volume 60_000
+
+  # Primary pumps start just over the game's SCRAM line (20% on Advanced),
+  # see Op.PrimaryPumps.startup_speed/0.
+
   # Start cooling pumps at this speed:
   @startup_cooling_speed 50
   # Need at least this % in the retention tank before we start the vacuum pump:
@@ -100,12 +112,14 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     check_power_source()
     test_control_rods()
     check_loop_readiness(loops)
+    isolate_unused_loops(loops)
 
     {:ok, _} = Op.CoreFill.start_link()
     {:ok, _} = Op.PCSTFill.start_link()
     if using_boron?(), do: begin_injecting_boron()
     start_pressurizer()
-    start_primary_circulation(loops, @startup_primary_speed)
+    {:ok, _} = Op.Pressurizer.start_link()
+    start_primary_circulation(loops, Op.PrimaryPumps.startup_speed())
     start_condenser()
     open_steam_valves(loops)
     capacity = enable_resistor_bank()
@@ -114,8 +128,12 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     {:ok, _} = Op.CondenserCooling.start_link()
     load_fuel(cores)
 
-    start_secondary_circulation(loops)
+    ensure_condenser_inventory()
 
+    # Fill control must be standing by before any feedwater moves: the
+    # drains close and the pumps start in start_secondary_circulation,
+    # and from that moment the steam generator and condenser levels are
+    # their problem.
     loops
     |> Enum.each(fn loop ->
       {:ok, _} = Op.SecondaryFill.start_link(loop: loop)
@@ -123,13 +141,19 @@ defmodule Mix.Tasks.AutoNuke.Startup do
 
     {:ok, _} = Op.CondenserFill.start_link()
 
+    start_secondary_circulation(loops)
+
     start_reaction()
     {:ok, _} = Op.CoreTemp.start_link(loops: loops)
     {:ok, _} = Op.PrimaryPumps.start_link()
     {:ok, _} = Op.ControlRods.start_link(mode: :direct)
+    # From here BoronLevel owns boron: it filters if the rods bottom out
+    # before criticality (the fixed pre-dose can overshoot on some plants).
+    stop_boron_injector()
+    {:ok, _} = Op.BoronLevel.start_link()
     achieve_criticality()
 
-    wait_for_min_steam()
+    wait_for_min_steam(loops)
     start_vacuum_pump()
     {:ok, _} = Op.VacuumTank.start_link()
 
@@ -184,16 +208,21 @@ defmodule Mix.Tasks.AutoNuke.Startup do
   defp test_control_rods do
     UI.console("Reactor Core")
 
-    1..9
-    |> Enum.map(fn bank ->
-      API.get_float_or_nil("ROD_BANK_POS_#{bank - 1}_ACTUAL")
-      |> test_rod_bank(bank)
-    end)
-    |> Enum.any?(fn r -> r == :fail end)
-    |> then(fn
-      true -> Mix.raise("Check control rod motor switches.")
-      false -> :ok
-    end)
+    failed =
+      1..9
+      |> Enum.filter(fn bank ->
+        API.get_float_or_nil("ROD_BANK_POS_#{bank - 1}_ACTUAL")
+        |> test_rod_bank(bank) == :fail
+      end)
+
+    if failed != [] do
+      UI.warn("Control rod bank(s) #{inspect(failed)} are ignoring orders.")
+      UI.notice("Check the rod bank switches and that the rod controller is working.")
+
+      UI.wait("Control Rod Bank Switches", "TURN ON", fn ->
+        Enum.all?(failed, &(rod_bank_test(&1) == :pass))
+      end)
+    end
   end
 
   defp test_rod_bank(nil, bank) do
@@ -201,31 +230,40 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     :not_installed
   end
 
+  defp test_rod_bank(actual, bank) when is_float(actual) do
+    UI.test("Control Rod Bank 0#{bank}", fn -> rod_bank_test(bank) end)
+  end
+
   @test_positions -5..5 |> Enum.to_list() |> List.delete(0)
 
-  defp test_rod_bank(actual, bank) when is_float(actual) do
+  # Rod writes always answer 200 (game WebServer.cs:1278).  With the bank
+  # switch off or the rod controller down, the game silently drops the
+  # order, so _ORDERED never changes — that's what this catches
+  # (controlNewCore.cs:454-457, 4546).  A bank motor without power,
+  # hydraulics, or with its SCRAM lever on *stores* the order but doesn't
+  # move (MotorBDC.cs:157-167); this test can't see that.
+  defp rod_bank_test(bank) do
     key = "ROD_BANK_POS_#{bank - 1}_ORDERED"
+    Memoize.invalidate(AutoNuke.API, :get_float, [key])
     init_pos = API.get_float(key)
-    test_pos = @test_positions |> Enum.take_random(3)
 
-    UI.test("Control Rod Bank 0#{bank}", fn ->
-      try do
-        test_pos
-        |> Enum.reduce_while(:pass, fn delta, :pass ->
-          set_pos = (init_pos + delta / 10) |> Float.round(1)
-          API.put(key, set_pos)
-          Process.sleep(100)
-          Memoize.invalidate(AutoNuke.API, :get_float, [key])
+    try do
+      @test_positions
+      |> Enum.take_random(3)
+      |> Enum.reduce_while(:pass, fn delta, :pass ->
+        set_pos = (init_pos + delta / 10) |> Float.round(1)
+        API.put(key, set_pos)
+        Process.sleep(100)
+        Memoize.invalidate(AutoNuke.API, :get_float, [key])
 
-          case API.get_float(key) do
-            ^set_pos -> {:cont, :pass}
-            _ -> {:halt, :fail}
-          end
-        end)
-      after
-        API.put(key, init_pos)
-      end
-    end)
+        case API.get_float(key) do
+          ^set_pos -> {:cont, :pass}
+          _ -> {:halt, :fail}
+        end
+      end)
+    after
+      API.put(key, init_pos)
+    end
   end
 
   def check_loop_readiness(loops) do
@@ -280,13 +318,36 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     end
   end
 
+  # A loop that is neither on nor expected to start keeps its isolation
+  # valves closed — always.
+  defp isolate_unused_loops(loops) do
+    case Enum.to_list(1..3) -- loops do
+      [] ->
+        :ok
+
+      unused ->
+        UI.notice(
+          "Loops #{inspect(unused)} stay out of service — closing their isolation valves."
+        )
+
+        unused
+        |> Enum.flat_map(&API.Valves.loop_isolation_valves/1)
+        |> Enum.filter(&(API.Valves.get_open_percent(&1) > 0))
+        |> case do
+          [] -> UI.success("Their isolation valves are all closed.")
+          open -> UI.Valves.bulk_close(open)
+        end
+    end
+  end
+
   defp start_pressurizer do
     UI.console("Pressurizer")
 
     [API.Valves.pzr_vent(), API.Valves.pzr_cooling()]
     |> UI.Valves.bulk_close()
 
-    UI.wait("Thermostat", "ON", &API.Pzr.get_thermostat_enabled?/0)
+    # Game no longer exposes thermostat state; the heaters-on wait below gates it.
+    UI.set("Thermostat", "turn ON")
     UI.set("Heating Power Level", "set to HIGH")
     UI.wait("Heating Power", "ON", &API.Pzr.get_heat_enabled?/0)
 
@@ -352,7 +413,7 @@ defmodule Mix.Tasks.AutoNuke.Startup do
 
     if using_boron?() do
       UI.console("Chemical Treatment")
-      target = @boron_target - 50
+      target = boron_target() - 50
 
       UI.ProgressBar.wait(
         config: UI.ProgressBar.Config.target(0, target, " ppm"),
@@ -364,7 +425,7 @@ defmodule Mix.Tasks.AutoNuke.Startup do
 
     loops
     |> Enum.map(&API.Pumps.primary/1)
-    |> Enum.each(&UI.Pumps.set_speed(&1, @startup_primary_speed, wait: true))
+    |> Enum.each(&UI.Pumps.set_speed(&1, Op.PrimaryPumps.startup_speed(), wait: true))
 
     UI.console("Condenser")
     API.Pumps.condenser_cooling() |> UI.Pumps.set_speed(@startup_cooling_speed, wait: true)
@@ -447,7 +508,11 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     cores
     |> Enum.each(fn core ->
       UI.wait("BAY #{core}: Fuel Temperature Gauge", "CONFIRM ACTIVE", fn ->
-        API.get_float("CORE_FUEL_#{core}_TEMPERATURE") > 20
+        # Reads exactly 0 while the bay is empty or its piston is up; once
+        # loaded it reads the fuel's own temperature, which never drops below
+        # ambient — and ambient can be below zero (game BloqueCombustibleNC.cs:428,
+        # WebServer.cs:1382).  So "active" is "not exactly 0", not "> 0".
+        API.get_float("CORE_FUEL_#{core}_TEMPERATURE") != 0.0
       end)
     end)
   end
@@ -604,8 +669,39 @@ defmodule Mix.Tasks.AutoNuke.Startup do
 
   defp get_core_temp, do: API.get_float("CORE_TEMP")
 
+  # See @condenser_min_volume.  Runs before anything can draw feedwater,
+  # so a short condenser is topped up while topping up is still easy.
+  defp ensure_condenser_inventory do
+    UI.console("Condenser")
+
+    vessel = API.Vessels.condenser()
+    volume = API.Vessels.get_fill_volume(vessel)
+
+    if volume >= @condenser_min_volume do
+      UI.success("Condenser inventory is #{round(volume)} L.")
+    else
+      UI.notice(
+        "Condenser inventory is #{round(volume)} L — filling the steam generators " <>
+          "from this would drain it dry.  Refilling to #{@condenser_min_volume} L first."
+      )
+
+      UI.Refill.refill(
+        pump: API.Pumps.condenser_freight(),
+        vessel: vessel,
+        # The condenser gauge reads in hL:
+        target_level: @condenser_min_volume / 100
+      )
+    end
+  end
+
   def start_secondary_circulation(loops) do
     UI.console("Steam Generator")
+
+    # The drains stay open while the plant is offline — shut them before
+    # the steam generators take feedwater.
+    loops
+    |> Enum.map(&API.Valves.steam_gen_drain/1)
+    |> UI.Valves.bulk_close()
 
     loops
     |> Enum.each(fn loop ->
@@ -622,14 +718,24 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     |> Enum.each(&UI.Pumps.start/1)
   end
 
-  defp wait_for_min_steam do
+  # STEAM_GEN_n_OUTLET is per simulation cycle (10 per game minute), not
+  # per minute.  Steam is heat-limited: it rises with primary pump speed,
+  # primary temperature, and SG level up to 40% (game
+  # GeneradorVaporTermodinamica.cs:48-66).  One loop at 14% primary sat at
+  # ~19 here; startup now runs primaries at 21%+ on Advanced, so this
+  # leaves headroom.  The turbine makes no torque below 30 bar inlet
+  # (TurbinaGeneradora.cs:886), which reduce_bypass's 60 bar covers.
+  @min_steam_per_loop 15
+
+  defp wait_for_min_steam(loops) do
     UI.console("Steam Generator")
+    target = @min_steam_per_loop * length(loops)
 
     UI.ProgressBar.wait(
-      config: UI.ProgressBar.Config.target(0, 50, " kg/min", 1),
+      config: UI.ProgressBar.Config.target(0, target, " kg/min", 1),
       label: "Total Steam",
       current_fn: &API.SteamGen.get_total_outlet/0,
-      done_fn: &(&1 >= 50)
+      done_fn: &(&1 >= target)
     )
   end
 
@@ -738,38 +844,59 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     UI.console("Chemical Treatment")
 
     init_boron = API.get_float("CHEM_BORON_PPM")
+    target = boron_target()
 
     UI.set_wait(
       "Boron Injection",
       "BEGIN",
-      fn -> API.get_float("CHEM_BORON_PPM") > min(init_boron, @boron_target) end,
+      fn -> API.get_float("CHEM_BORON_PPM") > min(init_boron, target) end,
       fn ->
         spawn_link(fn ->
           # Ensure only one:
           Process.register(self(), :boron_injector)
           PubSub.subscribe(self(), :ticker)
-          inject_boron_loop()
+          inject_boron_loop(target)
         end)
       end
     )
   end
 
-  defp inject_boron_loop do
+  defp boron_target do
+    if API.Misc.advanced?(), do: @boron_target_advanced, else: @boron_target_simplified
+  end
+
+  defp inject_boron_loop(target) do
     receive do
       {:tick, _} ->
         ppm = API.get_float("CHEM_BORON_PPM")
 
         rate =
-          if ppm >= @boron_target do
+          if ppm >= target do
             0
           else
-            ((@boron_target - ppm) / @boron_easing)
+            ((target - ppm) / @boron_easing)
             |> ceil()
             |> min(50)
           end
 
         API.put("CHEM_BORON_DOSAGE_ORDERED_RATE", rate)
-        inject_boron_loop()
+        inject_boron_loop(target)
+
+      :exit ->
+        API.put("CHEM_BORON_DOSAGE_ORDERED_RATE", 0)
+    end
+  end
+
+  # Synchronous, so BoronLevel reads the pump only after the injector's last write.
+  defp stop_boron_injector do
+    case Process.whereis(:boron_injector) do
+      nil ->
+        :ok
+
+      pid ->
+        ref = Process.monitor(pid)
+        send(pid, :exit)
+        receive do: ({:DOWN, ^ref, _, _, _} -> :ok)
     end
   end
 

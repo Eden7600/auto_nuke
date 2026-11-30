@@ -10,27 +10,38 @@ defmodule AutoNuke.Operator.SecondaryFill do
       steam_gen: nil,
       speed: nil,
       pump_capacity: nil,
-      adjustment: nil,
+      steam: nil,
       boost_mode: nil
     )
   end
 
   alias AutoNuke.API
   alias AutoNuke.API.{SteamGen, Pumps, Vessels}
+  alias AutoNuke.Smoother
   alias AutoNuke.Time, as: ANTime
 
-  # Target between 45% and 55% fill.
-  @fill_target_min 0.45
-  @fill_target_max 0.55
-  # Outside this range, adjust pump speed by 1, until reaching 50%.
-  @fill_target_pump_adjust 1
+  # Feedwater has to match steam draw, so the outlet reading is our
+  # feedforward term — averaged over this many ticks (one per in-game
+  # second).  The turbine's MSCV and bypass move every tick and the raw
+  # reading swings with them; chasing it 1:1 walked the pump through its
+  # whole range on an otherwise steady plant.
+  @steam_window 10
+
+  # Fill level to hold.
+  @fill_target 0.50
   # Keep fill between 30% and 70%.
   @fill_limit_min 0.30
   @fill_limit_max 0.70
-  # Outside this range, we have a 10% scaling range.
-  # This will scale pumps up to 100% at 20% fill or lower,
-  # and down to 0% at 80% fill or higher.
-  @fill_limit_span 0.10
+  # Speed units of trim per unit of fill error, inside the limits and
+  # outside them.  In-band the trim is gentle — the feedforward is doing
+  # the work and this only corrects drift — but it's worth ±10 speed at
+  # the limits, where it used to be a ±1 nudge that the feedforward
+  # simply swamped.  Both directions share the outer gain: the old ramps
+  # scaled towards 100 going down but towards 0 going up, so a low level
+  # was fought about four times harder than a high one and the level
+  # drifted up until the generator flooded.
+  @fill_band_gain 50
+  @fill_limit_gain 700
 
   defp process_name(loop_id) when is_integer(loop_id),
     do: __MODULE__ |> Module.concat("L#{loop_id}")
@@ -106,7 +117,8 @@ defmodule AutoNuke.Operator.SecondaryFill do
       loop: loop,
       steam_gen: steam_gen,
       speed: speed,
-      pump_capacity: capacity
+      pump_capacity: capacity,
+      steam: Smoother.new(@steam_window)
     }
 
     PubSub.subscribe(self(), :ticker)
@@ -173,59 +185,50 @@ defmodule AutoNuke.Operator.SecondaryFill do
 
     steam_gen = state.steam_gen
     fill_level = Vessels.get_fill_ratio(steam_gen.vessel)
-    adjust = determine_adjustment(state.adjustment, fill_level)
+    steam = state.steam |> Smoother.add(SteamGen.get_outlet(steam_gen))
 
     new_speed =
-      SteamGen.get_outlet(steam_gen)
-      |> maybe_boost(state.boost_mode)
-      |> calculate_speed(state.pump_capacity, fill_level, adjust)
+      steam
+      |> Smoother.average()
+      |> maybe_boost(state.pump_capacity, state.boost_mode)
+      |> calculate_speed(state.pump_capacity, fill_level)
+      |> apply_min_speed(loop)
 
-    if new_speed != old_speed && sanity_check(new_speed, loop) do
+    if new_speed != old_speed do
       Logger.info(log_prefix(loop) <> "Changing speed from #{old_speed} to #{new_speed}.")
       Pumps.set_speed(steam_gen.pump, new_speed)
     end
 
-    {:noreply, %State{state | speed: new_speed, adjustment: adjust}}
+    {:noreply, %State{state | speed: new_speed, steam: steam}}
   end
 
-  defp maybe_boost(steam_out, nil), do: steam_out
-  defp maybe_boost(_, _), do: 999_999
+  # Boost mode asks for the pump flat out, by claiming a steam draw the
+  # pump can only just keep up with.  The level trim still applies, so it
+  # backs off as the generator fills instead of pinning it at the brim.
+  defp maybe_boost(steam_out, _capacity, nil), do: steam_out
+  defp maybe_boost(_, capacity, _), do: capacity
 
-  defp determine_adjustment(nil, f) when f < @fill_target_min, do: :fill
-  defp determine_adjustment(nil, f) when f > @fill_target_max, do: :empty
-  defp determine_adjustment(:fill, f) when f >= 0.5, do: nil
-  defp determine_adjustment(:empty, f) when f <= 0.5, do: nil
-  defp determine_adjustment(current, _), do: current
-
-  defp calculate_speed(steam_outlet, pump_capacity, fill_level, adjust) do
+  defp calculate_speed(steam_outlet, pump_capacity, fill_level) do
     ideal = steam_outlet / pump_capacity * 100
 
-    cond do
-      fill_level < @fill_limit_min ->
-        base = ideal + @fill_target_pump_adjust
-        error = @fill_limit_min - fill_level
-        ratio = error / @fill_limit_span
-        base + (100 - base) * ratio
-
-      fill_level > @fill_limit_max ->
-        base = ideal - @fill_target_pump_adjust
-        error = fill_level - @fill_limit_max
-        ratio = error / @fill_limit_span
-        base - base * ratio
-
-      adjust == :fill ->
-        ideal + @fill_target_pump_adjust
-
-      adjust == :empty ->
-        ideal - @fill_target_pump_adjust
-
-      true ->
-        ideal
-    end
+    (ideal + level_trim(fill_level))
     |> round()
     |> max(0)
     |> min(100)
   end
+
+  # Speed to add to (or, negative, take off) the feedforward to bring the
+  # fill level back to target.  Continuous across the limits: the in-band
+  # term saturates at whichever limit was crossed, and the outer term
+  # takes over from there.
+  defp level_trim(fill_level) do
+    banded = fill_level |> max(@fill_limit_min) |> min(@fill_limit_max)
+    (@fill_target - banded) * @fill_band_gain + limit_trim(fill_level)
+  end
+
+  defp limit_trim(f) when f < @fill_limit_min, do: (@fill_limit_min - f) * @fill_limit_gain
+  defp limit_trim(f) when f > @fill_limit_max, do: (@fill_limit_max - f) * @fill_limit_gain
+  defp limit_trim(_), do: 0.0
 
   defp maybe_expire_boost_mode(%State{boost_mode: nil} = state), do: state
   defp maybe_expire_boost_mode(%State{boost_mode: :never} = state), do: state
@@ -239,22 +242,16 @@ defmodule AutoNuke.Operator.SecondaryFill do
     end
   end
 
-  defp sanity_check(0, loop) do
-    power = API.Generator.get_power_kw(loop)
-
-    if power > 0.1 do
-      Logger.warning([
-        log_prefix(loop),
-        "Sanity check failed: Power is #{power} kW, refusing to zero pump speed."
-      ])
-
-      false
-    else
-      true
-    end
+  # Never fully stop feedwater to a loop that's still making power.  The
+  # level trim can legitimately ask for zero on an overfilled generator,
+  # so this is a floor rather than a veto: vetoing the command left the
+  # pump latched at whatever it happened to be running at, because the
+  # refused speed was still recorded as the current one.
+  defp apply_min_speed(0, loop) do
+    if API.Generator.get_power_kw(loop) > 0.1, do: 1, else: 0
   end
 
-  defp sanity_check(_speed, _loop), do: true
+  defp apply_min_speed(speed, _loop), do: speed
 
   defp is_installed?(loop) do
     API.get_json("INSTALLED_LOOPS_JSON")

@@ -78,7 +78,7 @@ defmodule Mix.Tasks.AutoNuke.Loop.Stop do
       config: UI.ProgressBar.Config.target(max(temp, 100), 60, "°C", 1),
       label: "Temperature",
       current_fn: fn -> SteamGen.get_temperature(steam_gen) end,
-      done_fn: &(&1 <= 60)
+      done_fn: &(&1 <= 60 || SteamGen.dry?(steam_gen))
     )
 
     UI.ProgressBar.wait(

@@ -155,5 +155,58 @@ defmodule AutoNuke.Operator.SteamFlow.TurbineTest do
     end
   end
 
+  # The live failure (0+12:47): reactor tripped, steam far below the
+  # minimum, and the min-steam loop wound the bypass up to 100%.  Opening
+  # the bypass can't make steam the core isn't supplying.
+  describe "tick/1 when starved for steam" do
+    setup do
+      [turbine: new_turbine(loop: 1, power_level: 2, min_steam: 55, bypass: 20, pressure: 40)]
+    end
+
+    test "does not wind the bypass open chasing min steam", %{turbine: turbine} do
+      final_turbine =
+        1..@settle_time
+        |> Enum.reduce(turbine, fn _, old_t ->
+          API.mock_get("COOLANT_SEC_0_PRESSURE", 40)
+          API.mock_get("STEAM_GEN_0_OUTLET", 5)
+          Turbine.tick(old_t)
+        end)
+
+      # Pressure is under the 65-bar ceiling, so the pressure loop wants
+      # the bypass shut, and the starved min-steam loop defers to it.
+      assert final_turbine.bypass <= 1
+    end
+
+    test "does not wind up at normal pressure either (the 0+14:16 restart)", %{turbine: turbine} do
+      final_turbine =
+        1..@settle_time
+        |> Enum.reduce(turbine, fn _, old_t ->
+          API.mock_get("COOLANT_SEC_0_PRESSURE", 60)
+          API.mock_get("STEAM_GEN_0_OUTLET", 45)
+          Turbine.tick(old_t)
+        end)
+
+      assert final_turbine.bypass <= 1
+    end
+
+    test "resumes chasing min steam once there's pressure to release", %{turbine: turbine} do
+      starved =
+        Enum.reduce(1..10, turbine, fn _, old_t ->
+          API.mock_get("COOLANT_SEC_0_PRESSURE", 40)
+          API.mock_get("STEAM_GEN_0_OUTLET", 5)
+          Turbine.tick(old_t)
+        end)
+
+      recovered =
+        Enum.reduce(1..10, starved, fn _, old_t ->
+          API.mock_get("COOLANT_SEC_0_PRESSURE", 70)
+          API.mock_get("STEAM_GEN_0_OUTLET", 5)
+          Turbine.tick(old_t)
+        end)
+
+      assert recovered.bypass > starved.bypass
+    end
+  end
+
   defp new_turbine(opts \\ []), do: AutoNuke.Test.TurbineFactory.create(opts)
 end

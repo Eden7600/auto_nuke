@@ -51,7 +51,12 @@ defmodule AutoNuke.Tui.Dashboard do
       drills: %{cursor: 0, input: nil, flash: nil},
       history: %{core_temp: [], net_mw: [], sg_pressure: [], rods: [], xenon: []},
       diag: %{data: :err, fetched_at: nil, fetching_since: nil},
-      health_scroll: 0
+      health_scroll: 0,
+      # Flow-arrow animation phase: the game's tick counter, so pipes only
+      # flow while the sim advances.
+      anim: 0,
+      # Session scorecard, integrated over game time from data refreshes.
+      session: nil
     }
     |> start_fetch()
     |> start_diag_fetch()
@@ -60,8 +65,8 @@ defmodule AutoNuke.Tui.Dashboard do
   @impl true
   def update({:key, key}, state), do: handle_key(state.view, key, %{state | notice: nil})
 
-  def update({:tick, _n}, state) do
-    state = %{state | ticked_at: now_ms()}
+  def update({:tick, n}, state) do
+    state = %{state | ticked_at: now_ms(), anim: n}
 
     state =
       if state.view in [:ops, :ops_actions] do
@@ -89,7 +94,8 @@ defmodule AutoNuke.Tui.Dashboard do
        | data: data,
          fetched_at: now_ms(),
          fetching_since: nil,
-         history: push_history(state.history, data)
+         history: push_history(state.history, data),
+         session: update_session(state.session, data)
      }}
   end
 
@@ -106,6 +112,43 @@ defmodule AutoNuke.Tui.Dashboard do
   end
 
   def update(_event, state), do: {:ok, state}
+
+  # -- Session scorecard ------------------------------------------------------
+
+  # Integrate generation over game time and count in-band vs out-of-band
+  # demand samples. Game time can jump on reload; a weird delta counts as 0.
+  defp update_session(session, %{time_ts: ts} = data) when is_integer(ts) do
+    session = session || %{start_ts: ts, last_ts: ts, mwh: 0.0, in_band: 0, out_band: 0, peak_kw: nil}
+    dt = if ts - session.last_ts in 0..240, do: ts - session.last_ts, else: 0
+
+    mwh =
+      case data.power.gen_kw do
+        kw when is_number(kw) -> session.mwh + kw / 1000 * dt / 60
+        _ -> session.mwh
+      end
+
+    peak =
+      case {data.power.gen_kw, session.peak_kw} do
+        {kw, nil} when is_number(kw) -> kw
+        {kw, p} when is_number(kw) -> max(kw, p)
+        {_, p} -> p
+      end
+
+    {in_band, out_band} =
+      case data.demand do
+        %{projected_ratio: r, band: {mn, mx}} when is_number(r) ->
+          if r >= mn and r <= mx,
+            do: {session.in_band + 1, session.out_band},
+            else: {session.in_band, session.out_band + 1}
+
+        _ ->
+          {session.in_band, session.out_band}
+      end
+
+    %{session | last_ts: ts, mwh: mwh, in_band: in_band, out_band: out_band, peak_kw: peak}
+  end
+
+  defp update_session(session, _data), do: session
 
   defp push_history(history, data) do
     sg_avg =
@@ -597,22 +640,34 @@ defmodule AutoNuke.Tui.Dashboard do
 
   @impl true
   def render(%{data: data} = state, {cols, rows}) do
-    right_w = 24
+    right_w = 30
     left_w = cols - right_w
     left = 2
     right = left_w + 1
+    panel_w = left_w - 2
+
+    plant_h = 10
+    mid_row = 3 + plant_h
+    mid_h = 7
+    ann_row = mid_row + mid_h
+    ann_h = 4
+    log_row = ann_row + ann_h
+
+    demand_w = div(panel_w, 2)
+    xenon_w = panel_w - demand_w
 
     Canvas.new(cols, rows)
     |> Canvas.box({1, 1, cols, rows}, title: "AUTONUKE", style: [:cyan])
     |> header(data, state, cols)
-    |> core_panel({3, left, left_w - 2, 6}, data, state.history)
-    |> loops_panel({9, left, left_w - 2, 6}, data, state.history)
-    |> demand_panel({15, left, left_w - 2, 6}, data, state.history)
-    |> condenser_panel({21, left, left_w - 2, 5}, data)
-    |> operators_panel({3, right, right_w - 1, 15}, data)
-    |> health_panel({18, right, right_w - 1, 6}, data, state.diag)
-    |> tanks_panel({24, right, right_w - 1, 9}, data)
-    |> log_strip({26, left, left_w - 2, rows - 26})
+    |> plant_panel({3, left, panel_w, plant_h}, data, state)
+    |> demand_panel({mid_row, left, demand_w, mid_h}, data, state.history)
+    |> xenon_panel({mid_row, left + demand_w, xenon_w, mid_h}, data, state.history)
+    |> annunciator_panel({ann_row, left, panel_w, ann_h}, data, state)
+    |> operators_panel({3, right, right_w - 1, 16}, data)
+    |> health_panel({19, right, right_w - 1, 6}, data, state.diag)
+    |> tanks_panel({25, right, right_w - 1, 9}, data)
+    |> session_panel({34, right, right_w - 1, 6}, state, rows)
+    |> log_strip({log_row, left, panel_w, rows - log_row})
     |> hint_bar(state, rows)
     |> overlay(state, {cols, rows})
   end
@@ -783,18 +838,13 @@ defmodule AutoNuke.Tui.Dashboard do
 
       d ->
         {band_min, band_max} = d.band
+        bw = min(max(w - 36, 10), 40)
+        bar_c = col + 8
 
-        supplied =
-          "Hour #{pct(d.hour_elapsed)}   supplied #{fmt_mwh(d.supplied_kwh)}" <>
-            " of #{fmt_mwh(d.demand_kw)}"
-
-        {proj_text, proj_style} = projection(d.projected_ratio, band_min, band_max)
-
-        # The active override/boost values themselves, not just flags:
-        flags =
-          case overrides_for(data, "SteamFlow") do
-            [] -> ""
-            descs -> "   ⚙ " <> Enum.join(descs, " · ")
+        supplied_ratio =
+          case {d.supplied_kwh, d.demand_kw} do
+            {s, t} when is_number(s) and is_number(t) and t > 0 -> s / t
+            _ -> :err
           end
 
         levels =
@@ -803,32 +853,84 @@ defmodule AutoNuke.Tui.Dashboard do
             levels -> "MSCV " <> Enum.map_join(levels, "+", &to_string/1)
           end
 
-        target_style = if flags == "", do: [], else: [:yellow]
+        flags =
+          case overrides_for(data, "SteamFlow") do
+            [] -> []
+            descs -> [{"   ⚙ " <> Enum.join(descs, " · "), [:yellow, :bright]}]
+          end
 
         canvas
-        |> Canvas.put_text(row + 1, col + 2, supplied)
-        |> Canvas.put_text(row + 2, col + 2, proj_text, proj_style)
+        |> Canvas.put_text(row + 1, col + 2, "hour ", [:cyan])
+        |> Canvas.put_text(row + 1, bar_c, Canvas.bar(d.hour_elapsed, 1, bw), [:cyan])
+        |> Canvas.put_text(row + 1, bar_c + bw + 1, pct(d.hour_elapsed))
+        |> Canvas.put_text(row + 1, bar_c + bw + 7, levels, [:faint])
+        |> Canvas.put_text(row + 2, col + 2, "MWh  ", [:cyan])
+        |> Canvas.put_text(row + 2, bar_c, Canvas.bar(supplied_ratio, 1, bw), [:green])
+        |> pace_marker(row + 2, bar_c, bw, d.hour_elapsed)
         |> Canvas.put_text(
           row + 2,
-          col + 28,
-          "target #{pct(d.target)}  (band #{pct(band_min)}–#{pct(band_max)})",
-          target_style
+          bar_c + bw + 1,
+          "#{fmt_mwh(d.supplied_kwh)} of #{fmt_mwh(d.demand_kw)}"
         )
+        |> proj_scale(row + 3, col + 2, bar_c, bw, d.projected_ratio, band_min, band_max)
+        |> Canvas.put_text(row + 4, col + 2, "net  ", [:cyan])
+        |> Canvas.put_text(row + 4, bar_c, "#{fmt_mw(d.supply_kw)} ", [:bright])
         |> Canvas.put_text(
-          row + 3,
-          col + 2,
-          "net #{fmt_mw(d.supply_kw)}  " <> Canvas.sparkline(history.net_mw, w - 24)
+          row + 4,
+          bar_c + 10,
+          Canvas.sparkline(history.net_mw, max(w - (bar_c + 10 - col) - 2, 0)),
+          [:green]
         )
         |> Canvas.put_segments(
-          row + 4,
+          row + 5,
           col + 2,
-          [{levels, []}, {flags, [:yellow, :bright]}],
+          [{"target #{pct(d.target)}  band #{pct(band_min)}–#{pct(band_max)}", [:faint]} | flags],
           w - 4
         )
     end
   end
 
-  defp projection(nil, _min, _max), do: {"proj ──", [:faint]}
+  # "You should be here by now": expected-pace tick on the supplied bar.
+  defp pace_marker(canvas, r, bar_c, bw, hour) when is_number(hour) do
+    Canvas.put_text(canvas, r, bar_c + round(hour * (bw - 1)), "┊", [:white, :bright])
+  end
+
+  defp pace_marker(canvas, _r, _bar_c, _bw, _hour), do: canvas
+
+  # The projection drawn on a scale of the demand band: green band region,
+  # ▲ marker at the projected ratio.
+  defp proj_scale(canvas, r, label_c, bar_c, bw, ratio, band_min, band_max) do
+    lo = band_min - 0.05
+    hi = band_max + 0.05
+    pos = fn x -> round((min(max(x, lo), hi) - lo) / (hi - lo) * (bw - 1)) end
+    b0 = pos.(band_min)
+    b1 = pos.(band_max)
+
+    canvas =
+      canvas
+      |> Canvas.put_text(r, label_c, "proj ", [:cyan])
+      |> Canvas.put_text(r, bar_c, String.duplicate("─", bw), [:faint])
+      |> Canvas.put_text(r, bar_c + b0, String.duplicate("━", b1 - b0 + 1), [:green])
+
+    case ratio do
+      x when is_number(x) ->
+        {text, style} = projection(x, band_min, band_max)
+
+        hint =
+          cond do
+            x < band_min -> " LOW"
+            x > band_max -> " HIGH"
+            true -> " ✓"
+          end
+
+        canvas
+        |> Canvas.put_text(r, bar_c + pos.(x), "▲", style ++ [:bright])
+        |> Canvas.put_text(r, bar_c + bw + 1, text <> hint, style)
+
+      _ ->
+        Canvas.put_text(canvas, r, bar_c + bw + 1, "proj ──", [:faint])
+    end
+  end
 
   defp projection(ratio, band_min, band_max) do
     style =
@@ -942,106 +1044,382 @@ defmodule AutoNuke.Tui.Dashboard do
   defp message_style(:debug), do: [:faint]
   defp message_style(_), do: []
 
-  defp core_panel(canvas, {row, col, w, _h} = rect, %{core: core, pzr: pzr} = data, history) do
-    target =
-      case core.target do
-        :err -> ""
-        t -> " → #{fmt(t, "", 1)}"
-      end
+  # -- Plant schematic --------------------------------------------------------
 
-    rods =
-      core.rods
-      |> Enum.map(fn
-        {_, nil} -> "──"
-        {_, :err} -> "··"
-        {_, pos} -> "#{round(pos)}"
+  # The live mimic diagram: core vessel → SG manifold → per-loop lanes
+  # (steam generator → turbine) → grid collector, with the condenser
+  # return bus underneath. Flow markers march one cell per game tick, so
+  # the plant visibly stops when the sim pauses.
+  defp plant_panel(canvas, {row, col, w, _h} = rect, data, state) do
+    %{pzr: pzr} = data
+    phase = if is_number(data.sim_speed) and data.sim_speed > 0, do: state.anim, else: 0
+
+    # Below ~125 interior columns the lanes switch to a compact format so
+    # the turbine column still fits inside the panel.
+    compact? = w < 125
+    mc = col + 20
+    lane_c = mc + 3
+    sg_w = if compact?, do: 26, else: 36
+    turb_w = if compact?, do: 18, else: 24
+    cc = max(col + w - 30, lane_c + sg_w + turb_w + 7)
+    steam_len = min(max(cc - lane_c - sg_w - turb_w - 7, 4), 16)
+    turb_c = lane_c + sg_w + steam_len + 1
+    grid_c = cc + 2
+    geo = %{mc: mc, lane_c: lane_c, sg_w: sg_w, steam_len: steam_len, turb_c: turb_c, cc: cc, turb_w: turb_w, compact?: compact?}
+
+    canvas =
+      canvas
+      |> Canvas.box(rect, title: "PLANT", style: [:green])
+      |> core_vessel({row + 2, col + 2}, data)
+      |> Canvas.put_segments(
+        row + 1,
+        mc + 3,
+        [
+          {"PZR ", [:cyan]},
+          {"#{fmt(pzr.temp, "°C", 0)} · #{fmt(pzr.pressure, "bar", 1)} · heat #{onoff(pzr.heaters)}", []}
+        ],
+        w - 24
+      )
+      |> Canvas.put_text(row + 2, lane_c + 5, "STEAM GENERATORS", [:faint])
+      |> Canvas.put_text(row + 2, turb_c + 3, "TURBINES", [:faint])
+      |> flow_h(row + 4, col + 17, mc - col - 17, :right, phase, :red)
+      |> Canvas.put_text(row + 3, mc, "╭", [:green])
+      |> Canvas.put_text(row + 4, mc, "┤", [:green])
+      |> Canvas.put_text(row + 5, mc, "╰", [:green])
+      |> Canvas.put_text(row + 3, cc, "╮", [:green])
+      |> Canvas.put_text(row + 4, cc, "├", [:green])
+      |> Canvas.put_text(row + 5, cc, "╯", [:green])
+
+    canvas =
+      data.loops
+      |> Enum.with_index()
+      |> Enum.reduce(canvas, fn {l, i}, acc ->
+        lane(acc, row + 3 + i, geo, data, l, phase)
       end)
-      |> Enum.join(" ")
 
-    temp_text = "Temp #{fmt(core.temp, "°C", 1)}#{target}"
-
-    rods_tag =
-      case overrides_for(data, "ControlRods") do
-        [] -> ""
-        descs -> " ⚙" <> Enum.join(descs, ", ")
+    # The grid block only draws when the collector sits at its natural
+    # spot; on very narrow panels it would smear across the border.
+    canvas =
+      if cc == col + w - 30 do
+        canvas
+        |> flow_h(row + 4, cc + 1, 3, :right, phase, :yellow)
+        |> Canvas.put_segments(
+          row + 4,
+          grid_c + 3,
+          [{"⌁ GRID ", [:yellow, :bright]}, {fmt_mw(data.power.gen_kw), [:bright]}],
+          max(col + w - grid_c - 4, 0)
+        )
+        |> Canvas.put_text(row + 5, grid_c + 3, "load #{fmt(data.power.demand_mw, "MW", 1)}", [:faint])
+      else
+        canvas
       end
 
-    rods_text = "Rods #{rods} %" <> rods_tag
-
-    canvas
-    |> Canvas.box(rect, title: "CORE", style: [:green])
-    |> Canvas.put_text(row + 1, col + 2, temp_text, [:bright])
-    |> then(fn c ->
-      # An overridden temperature target is drawn in yellow, in place:
-      case {target, overrides_for(data, "CoreTemp")} do
-        {"", _} ->
-          c
-
-        {_, []} ->
-          c
-
-        {t, _} ->
-          start = col + 2 + String.length(temp_text) - String.length(t)
-          Canvas.put_text(c, row + 1, start, t <> " ⚙", [:yellow, :bright])
-      end
-    end)
-    |> Canvas.put_text(row + 2, col + 2, rods_text)
-    |> then(fn c ->
-      case rods_tag do
-        "" ->
-          c
-
-        tag ->
-          start = col + 2 + String.length(rods_text) - String.length(tag)
-          Canvas.put_text(c, row + 2, start, tag, [:yellow])
-      end
-    end)
-    |> Canvas.put_text(row + 3, col + 2, "Boron #{fmt(core.boron_ppm, "ppm", 0)}")
-    |> Canvas.put_text(row + 4, col + 2, "Fill #{fmt(core.fill, "m³", 0)}")
-    |> spark_after(row + 1, col, temp_text, history.core_temp, w)
-    |> spark_after(row + 2, col, rods_text, history.rods, w)
-    |> poison_line(row + 3, col, core, history, w)
-    |> Canvas.put_text(row + 1, col + w - 24, "PZR #{fmt(pzr.temp, "°C", 0)}")
-    |> Canvas.put_text(row + 2, col + w - 24, "    #{fmt(pzr.pressure, "bar", 1)}")
-    |> Canvas.put_text(row + 3, col + w - 24, "    heat #{onoff(pzr.heaters)}")
+    condenser_bus(canvas, row + 7, mc, cc, data, phase)
   end
 
-  # Xenon/iodine readout with trend sparkline, sharing the Boron row.
-  defp poison_line(canvas, row, col, core, history, w) do
-    start = col + 24
-    budget = col + w - 26 - start
+  # A double-line box — the vessel look for the core.
+  defp dbox(canvas, {row, col, w, h}, title, style) do
+    bottom = row + h - 1
 
-    if budget >= 12 do
-      # Rods sitting mostly out is normal under the boron-heavy strategy;
-      # red only when the wave has eaten into the reserve band. Yellow at
-      # the xenon ceiling XenonGuard warns on.
-      xe_style =
-        case rod_margin(core) do
-          m when is_number(m) and m < 10 -> [:red, :bright]
-          _ -> if is_number(core.xenon) and core.xenon > 20, do: [:yellow], else: []
+    canvas
+    |> Canvas.fill({row, col, w, h})
+    |> Canvas.put_text(row, col, "╔" <> String.duplicate("═", w - 2) <> "╗", style)
+    |> Canvas.put_text(bottom, col, "╚" <> String.duplicate("═", w - 2) <> "╝", style)
+    |> then(fn acc ->
+      Enum.reduce((row + 1)..(bottom - 1)//1, acc, fn r, a ->
+        a
+        |> Canvas.put_text(r, col, "║", style)
+        |> Canvas.put_text(r, col + w - 1, "║", style)
+      end)
+    end)
+    |> Canvas.put_text(row, col + 2, title, style)
+  end
+
+  defp core_vessel(canvas, {r, c}, %{core: core} = data) do
+    title =
+      case overrides_for(data, "ControlRods") do
+        [] -> " CORE "
+        _ -> " CORE ⚙ "
+      end
+
+    {target, target_style} =
+      case {core.target, overrides_for(data, "CoreTemp")} do
+        {:err, _} -> {"→ ──", [:faint]}
+        {t, []} -> {"→ #{fmt(t, "°C", 1)}", [:faint]}
+        {t, _} -> {"→ #{fmt(t, "°C", 1)} ⚙", [:yellow, :bright]}
+      end
+
+    {bars, margin} = rod_bars(core)
+
+    rods_style =
+      case margin do
+        m when is_number(m) and m < 10 -> [:red, :bright]
+        _ -> [:cyan]
+      end
+
+    canvas
+    |> dbox({r, c, 15, 7}, title, [:green, :bright])
+    |> Canvas.put_text(r + 1, c + 2, fmt(core.temp, "°C", 1), [:bright])
+    |> Canvas.put_text(r + 2, c + 2, target, target_style)
+    |> Canvas.put_text(r + 3, c + 2, "B #{fmt(core.boron_ppm, "ppm", 0)}")
+    |> Canvas.put_text(r + 4, c + 2, "F #{fmt(core.fill, "m³", 0)}")
+    |> Canvas.put_text(r + 5, c + 2, bars, rods_style)
+    |> Canvas.put_text(r + 5, c + 11, margin_label(margin), [:faint])
+  end
+
+  @rod_glyphs ~w(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+
+  # One glyph per rod bank: bar height = insertion depth (the reactivity
+  # reserve XenonGuard cares about). Absent banks render as dots.
+  defp rod_bars(%{rods: rods} = core) do
+    bars =
+      Enum.map_join(rods, fn
+        {_bank, pos} when is_number(pos) ->
+          Enum.at(@rod_glyphs, round(min(max(pos, 0), 100) / 100 * 7))
+
+        {_bank, _} ->
+          "·"
+      end)
+
+    {bars, rod_margin(core)}
+  end
+
+  defp margin_label(m) when is_number(m), do: String.pad_leading("#{round(m)}", 3)
+  defp margin_label(_), do: ""
+
+  defp lane(canvas, r, geo, data, l, phase) do
+    %{mc: mc, lane_c: lane_c, sg_w: sg_w, steam_len: steam_len, turb_c: turb_c, cc: cc, turb_w: turb_w, compact?: compact?} = geo
+    {mark, mark_style, service?} = loop_state_mark(data, l.loop)
+    base = if service?, do: [], else: [:faint]
+
+    sg =
+      if compact? do
+        "#{String.pad_leading(fmt(l.sg_temp, "", 0), 4)}°C " <>
+          "#{String.pad_leading(fmt(l.sg_pressure, "", 1), 5)}b " <>
+          "#{String.pad_leading(fmt(l.outlet, "", 0), 3)}kg"
+      else
+        "#{String.pad_leading(fmt(l.sg_temp, "", 1), 6)}°C " <>
+          "#{String.pad_leading(fmt(l.sg_pressure, "", 1), 5)} bar " <>
+          "#{String.pad_leading(fmt(l.outlet, "", 0), 4)} kg/m"
+      end
+
+    boost =
+      case overrides_for(data, "SecondaryFill L#{l.loop}") do
+        [] -> ""
+        _ -> "⚙"
+      end
+
+    canvas =
+      canvas
+      |> Canvas.put_text(r, mc + 1, "─▶", if(service?, do: [:red], else: [:faint]))
+      |> Canvas.put_text(r, lane_c + 1, circled(l.loop), if(service?, do: [:cyan, :bright], else: [:faint]))
+      |> Canvas.put_text(r, lane_c + 3, mark, mark_style)
+      |> Canvas.put_text(r, lane_c + 5, sg, base)
+      |> then(fn c ->
+        if boost == "" do
+          c
+        else
+          Canvas.put_text(c, r, lane_c + 5 + String.length(sg) + 1, boost, [:yellow, :bright])
+        end
+      end)
+
+    steaming? = service? and is_number(l.outlet) and l.outlet > 1
+
+    canvas =
+      if steaming? do
+        flow_h(canvas, r, lane_c + sg_w, steam_len, :right, phase, :white)
+      else
+        Canvas.put_text(canvas, r, lane_c + sg_w, String.duplicate("╌", steam_len), [:faint])
+      end
+
+    turb =
+      case {service?, l.connected} do
+        {false, _} ->
+          [{"× out of service", [:faint]}]
+
+        {_, true} when compact? ->
+          [
+            {"⚡", [:yellow, :bright]},
+            {String.pad_leading(fmt_mw(l.gen_kw), 8), [:bright]},
+            {" #{fmt(l.gen_hz, "", 1)} ", []},
+            {hz_mark(l.gen_hz), hz_mark_style(l.gen_hz)}
+          ]
+
+        {_, true} ->
+          [
+            {"⚡ ", [:yellow, :bright]},
+            {String.pad_leading(fmt_mw(l.gen_kw), 8), [:bright]},
+            {" #{fmt(l.gen_hz, "Hz", 1)} ", []},
+            {hz_mark(l.gen_hz), hz_mark_style(l.gen_hz)}
+          ]
+
+        {_, false} ->
+          [{"○ off grid", [:faint]}]
+
+        {_, :err} ->
+          [{"──", [:faint]}]
+      end
+
+    canvas = Canvas.put_segments(canvas, r, turb_c + 1, turb, turb_w)
+
+    link_c = turb_c + turb_w + 1
+    link = String.duplicate(if(l.connected == true, do: "─", else: " "), max(cc - link_c, 0))
+    Canvas.put_text(canvas, r, link_c, link, [:faint])
+  end
+
+  # 50 Hz within ±0.3 is synced; anything else deserves a glance.
+  defp hz_mark(hz) when is_number(hz) and abs(hz - 50.0) <= 0.3, do: "✓"
+  defp hz_mark(hz) when is_number(hz), do: "⚠"
+  defp hz_mark(_), do: ""
+
+  defp hz_mark_style(hz) when is_number(hz) and abs(hz - 50.0) <= 0.3, do: [:green]
+  defp hz_mark_style(_), do: [:yellow, :bright]
+
+  # The return bus: condensate flowing right-to-left back to the feed side.
+  defp condenser_bus(canvas, r, mc, cc, data, phase) do
+    c = data.condenser
+
+    boosts =
+      [
+        {overrides_for(data, "CondenserFill"), " ⚙fill"},
+        {overrides_for(data, "CondenserCooling"), " ⚙cool"}
+      ]
+      |> Enum.filter(fn {ovr, _} -> ovr != [] end)
+      |> Enum.map(fn {_, label} -> {label, [:yellow, :bright]} end)
+
+    segs =
+      [
+        {" CONDENSER ", [:cyan, :bright]},
+        {"#{fmt(c.temp, "°C", 1)} · ", []},
+        {"vac #{fmt(ratio_percent(c.vacuum), "%", 1)}", vac_style(c.vacuum)},
+        {" · pump #{onoff(c.vac_active)} · fill #{fmt(c.fill, "%", 1)} · ret #{fmt(c.retention, "%", 1)}", []}
+      ] ++ boosts ++ [{" ", []}]
+
+    text_w = segs |> Enum.map(fn {t, _} -> Canvas.display_width(t) end) |> Enum.sum()
+
+    canvas
+    |> flow_h(r, mc, 5, :left, phase, :cyan)
+    |> Canvas.put_segments(r, mc + 5, segs, max(cc - mc - 5, 0))
+    |> flow_h(r, mc + 5 + text_w, cc - mc - 4 - text_w, :left, phase, :cyan)
+  end
+
+  defp vac_style(v) when is_number(v) and v < 0.90, do: [:red, :bright]
+  defp vac_style(v) when is_number(v) and v < 0.95, do: [:yellow]
+  defp vac_style(_), do: []
+
+  # A pipe whose flow markers march along it, one cell per game tick.
+  defp flow_h(canvas, _row, _col, len, _dir, _phase, _color) when len < 1, do: canvas
+
+  defp flow_h(canvas, row, col, len, dir, phase, color) do
+    canvas = Canvas.put_text(canvas, row, col, String.duplicate("═", len), [color, :faint])
+
+    {marker, offset} =
+      case dir do
+        :right -> {"▶", fn i -> Integer.mod(i - phase, 4) end}
+        :left -> {"◀", fn i -> Integer.mod(i + phase, 4) end}
+      end
+
+    0..(len - 1)
+    |> Enum.filter(&(offset.(&1) == 0))
+    |> Enum.reduce(canvas, &Canvas.put_text(&2, row, col + &1, marker, [color, :bright]))
+  end
+
+  # -- Xenon forecast ---------------------------------------------------------
+
+  # Iodine on hand turns into xenon within hours (6 h on Normal, 4-10 h on
+  # Advanced — AutoNuke.CoreModel), so xenon + iodine is the coming peak.
+  # This panel is the early-warning radar: current xenon vs. XenonGuard's
+  # ceiling (difficulty-dependent: it's a reactivity cost), the committed
+  # xenon, the trend, and how much rod reserve is left to ride a wave out.
+  defp xenon_panel(canvas, {row, col, w, _h} = rect, %{core: core} = data, history) do
+    canvas = Canvas.box(canvas, rect, title: "XENON", style: [:green])
+
+    advanced? = Map.get(core, :advanced?) == true
+    ceiling = AutoNuke.Operator.XenonGuard.xenon_ceiling(advanced?)
+    committed = committed_xenon(core, advanced?)
+    wave? = Enum.any?(Map.get(data, :overrides, []), &(&1.op == "XenonGuard"))
+    margin = rod_margin(core)
+
+    bw = min(max(w - 34, 8), 30)
+    bar_c = col + 8
+
+    xe_style =
+      cond do
+        is_number(core.xenon) and core.xenon > ceiling -> [:red, :bright]
+        is_number(core.xenon) and core.xenon > 0.8 * ceiling -> [:yellow]
+        true -> [:green]
+      end
+
+    io_style =
+      if is_number(committed) and committed > ceiling,
+        do: [:yellow, :bright],
+        else: []
+
+    {rods_text, rods_style} =
+      case margin do
+        m when is_number(m) and m < 10 -> {"#{round(m)}% inserted — reserve nearly gone", [:red, :bright]}
+        m when is_number(m) -> {"#{round(m)}% inserted — wave reserve", [:faint]}
+        _ -> {"── no rod data", [:faint]}
+      end
+
+    {phase_text, phase_style} = xenon_phase(core, history, ceiling, committed, advanced?, wave?)
+
+    canvas
+    |> Canvas.put_text(row + 1, col + 2, Canvas.clip(phase_text, w - 4), phase_style)
+    |> Canvas.put_text(row + 2, col + 2, "Xe   ", [:cyan])
+    |> Canvas.put_text(row + 2, bar_c, Canvas.bar(core.xenon, ceiling * 1.2, bw), xe_style)
+    |> Canvas.put_text(row + 2, bar_c + bw + 1, "#{fmt(core.xenon, "", 1)}  ceiling #{fmt(ceiling, "", 0)}")
+    |> Canvas.put_text(row + 3, col + 2, "I    ", [:cyan])
+    |> Canvas.put_segments(
+      row + 3,
+      bar_c,
+      [
+        {"#{fmt(core.iodine, "", 1)} stored → Xe #{fmt(committed, "", 1)} committed", io_style},
+        {"  +#{fmt(core.iodine_gen, "", 2)}/cycle", [:faint]}
+      ],
+      w - (bar_c - col) - 2
+    )
+    |> Canvas.put_text(row + 4, col + 2, "trend", [:cyan])
+    |> Canvas.put_text(row + 4, bar_c, Canvas.sparkline(history.xenon, max(w - (bar_c - col) - 2, 0)), [:green])
+    |> Canvas.put_text(row + 5, col + 2, "rods ", [:cyan])
+    |> Canvas.put_text(row + 5, bar_c, Canvas.bar(margin, 100, bw), if(rods_style == [:faint], do: [:cyan], else: rods_style))
+    |> Canvas.put_text(row + 5, bar_c + bw + 1, Canvas.clip(rods_text, max(w - (bar_c + bw + 1 - col) - 2, 0)), rods_style)
+  end
+
+  defp committed_xenon(%{xenon: xe, iodine: io}, advanced?) when is_number(xe) and is_number(io),
+    do: AutoNuke.Operator.XenonGuard.committed(xe, io, advanced?)
+
+  defp committed_xenon(_core, _advanced?), do: nil
+
+  defp xenon_phase(core, history, ceiling, committed, advanced?, wave?) do
+    cond do
+      wave? or (is_number(core.xenon) and core.xenon > ceiling) ->
+        {"● WAVE IN PROGRESS — riding it out on rod and boron margin", [:red, :bright]}
+
+      is_number(committed) and committed > ceiling ->
+        eta = if advanced?, do: "4-10 h", else: "~6 h"
+        {"● BUILDING — iodine on hand lands as a wave within #{eta}", [:yellow, :bright]}
+
+      true ->
+        case xenon_trend(history.xenon) do
+          :rising -> {"● RISING", [:yellow]}
+          :falling -> {"● DECAYING — burning off", [:green]}
+          :flat -> {"● QUIET", [:green]}
+        end
+    end
+  end
+
+  defp xenon_trend(values) do
+    case values |> Enum.filter(&is_number/1) |> Enum.take(-6) do
+      [first | _] = ns when length(ns) >= 2 ->
+        cond do
+          List.last(ns) - first > 0.5 -> :rising
+          List.last(ns) - first < -0.5 -> :falling
+          true -> :flat
         end
 
-      # Iodine *production* is the leading signal: it becomes xenon 6
-      # game-hours later. Highlight it before it becomes a wave.
-      io_style =
-        if is_number(core.iodine_gen) and core.iodine_gen > 3.5,
-          do: [:yellow],
-          else: [:faint]
-
-      Canvas.put_segments(
-        canvas,
-        row,
-        start,
-        [
-          {"Xe #{fmt(core.xenon, "", 1)} ", xe_style},
-          {Canvas.sparkline(history.xenon, 10) <> " ", [:green]},
-          {"I+#{fmt(core.iodine_gen, "", 1)} ", io_style},
-          {"Σ#{fmt(core.iodine, "", 0)}", [:faint]}
-        ],
-        budget
-      )
-    else
-      canvas
+      _ ->
+        :flat
     end
   end
 
@@ -1055,57 +1433,164 @@ defmodule AutoNuke.Tui.Dashboard do
     end
   end
 
-  # Draw a sparkline after `text`, in whatever room remains before the
-  # PZR block; skipped when the terminal is too narrow to fit one.
-  defp spark_after(canvas, row, col, text, values, w) do
-    start = col + 2 + String.length(text) + 2
-    width = min(col + w - 26 - start, 20)
+  # -- Annunciator ------------------------------------------------------------
 
-    if width >= 5 do
-      Canvas.put_text(canvas, row, start, Canvas.sparkline(values, width), [:green])
-    else
+  # A classic control-room annunciator: a fixed grid of named tiles that
+  # light yellow (attention) or red (alarm). Fixed positions mean the eye
+  # learns where each fault lives; MELTDOWN flashes with the tick.
+  defp annunciator_panel(canvas, {row, col, w, _h} = rect, data, state) do
+    tiles = annunciator_tiles(data, state)
+    lit = Enum.count(tiles, fn {_t, s} -> s != :off end)
+
+    {title, style} =
+      if lit == 0,
+        do: {"ANNUNCIATOR — all clear", [:green]},
+        else: {"ANNUNCIATOR — #{lit} LIT", [:yellow, :bright]}
+
+    canvas = Canvas.box(canvas, rect, title: title, style: style)
+
+    per_row = div(length(tiles) + 1, 2)
+    tw = min(max(div(w - 3, per_row), 10), 15)
+
+    tiles
+    |> Enum.with_index()
+    |> Enum.reduce(canvas, fn {{label, status}, i}, acc ->
+      r = row + 1 + div(i, per_row)
+      c = col + 2 + rem(i, per_row) * tw
+      Canvas.put_text(acc, r, c, tile_label(label, tw - 1), tile_style(status, state.anim))
+    end)
+  end
+
+  defp annunciator_tiles(%{health: health, demand: demand, power: power, condenser: cond, tanks: tanks} = data, state) do
+    issues =
+      case health.issues do
+        :err -> []
+        list -> list
+      end
+
+    has? = fn label -> label in issues end
+    device? = Enum.any?(issues, &String.contains?(&1, ": "))
+
+    proj_out =
+      case demand do
+        %{projected_ratio: r, band: {mn, mx}} when is_number(r) -> r < mn or r > mx
+        _ -> false
+      end
+
+    integrity =
+      case health.integrity do
+        i when is_number(i) and i < 70 -> :alarm
+        i when is_number(i) and i < 99 -> :warn
+        _ -> :off
+      end
+
+    vac =
+      case cond.vacuum do
+        v when is_number(v) and v < 0.90 -> :alarm
+        v when is_number(v) and v < 0.95 -> :warn
+        _ -> :off
+      end
+
+    wave =
+      if has?.("Xenon wave in progress") do
+        case rod_margin(data.core) do
+          m when is_number(m) and m < 10 -> :alarm
+          _ -> :warn
+        end
+      else
+        :off
+      end
+
+    tank_low = Enum.any?(tanks, fn {_label, f} -> is_number(f) and f < 15 end)
+
+    [
+      {"MELTDOWN", flag(has?.("MELTDOWN IMMINENT"), :flash)},
+      {"ALARMS", flag(has?.("Alarms active"), :alarm)},
+      {"INTEGRITY", integrity},
+      {"XE WAVE", wave},
+      {"IODINE", flag(has?.("Iodine production high"), :warn)},
+      {"OFF-BAND", flag(proj_out, :warn)},
+      {"RODS", flag(has?.("Rods deformed") or has?.("Rods misaligned"), :alarm)},
+      {"CND PUMP", flag(has?.("Condenser pump overload"), :alarm)},
+      {"DIESEL", flag(power.supply == :diesel, :alarm)},
+      {"BATTERY", flag(power.supply == :batteries, :alarm)},
+      {"EXT PWR", flag(power.supply == :external, :warn)},
+      {"LOW VAC", vac},
+      {"EM GEN",
+       flag(
+         has?.("Em. generator 1 maintenance") or has?.("Em. generator 2 maintenance"),
+         :warn
+       )},
+      {"TANK LOW", flag(tank_low, :warn)},
+      {"DEVICE", flag(device?, :alarm)},
+      {"STALE", flag(data.time == :err or stale?(state), :warn)}
+    ]
+  end
+
+  defp flag(true, level), do: level
+  defp flag(_condition, _level), do: :off
+
+  defp tile_label(label, width) do
+    pad = max(width - String.length(label), 0)
+    left = div(pad, 2)
+    String.duplicate(" ", left) <> label <> String.duplicate(" ", pad - left)
+  end
+
+  defp tile_style(:off, _anim), do: [:faint]
+  defp tile_style(:warn, _anim), do: [:yellow_background, :black]
+  defp tile_style(:alarm, _anim), do: [:red_background, :white, :bright]
+
+  defp tile_style(:flash, anim) do
+    if rem(anim, 2) == 0, do: [:red_background, :white, :bright], else: [:red, :bright]
+  end
+
+  # -- Session scorecard panel ------------------------------------------------
+
+  defp session_panel(canvas, {row, col, _w, h} = rect, %{session: session}, rows) do
+    if row + h - 1 > rows - 1 do
       canvas
+    else
+      canvas = Canvas.box(canvas, rect, title: "SESSION", style: [:green])
+
+      case session do
+        nil ->
+          Canvas.put_text(canvas, row + 1, col + 2, "collecting…", [:faint])
+
+        s ->
+          total = s.in_band + s.out_band
+
+          {in_text, in_style} =
+            case total do
+              0 -> {"──", [:faint]}
+              n -> in_band_score(s.in_band / n)
+            end
+
+          canvas
+          |> Canvas.put_text(row + 1, col + 2, "uptime")
+          |> Canvas.put_text(row + 1, col + 13, AutoNuke.Time.timestamp_to_string(s.last_ts - s.start_ts), [:bright])
+          |> Canvas.put_text(row + 2, col + 2, "delivered")
+          |> Canvas.put_text(row + 2, col + 13, "#{:erlang.float_to_binary(s.mwh, decimals: 1)} MWh", [:bright])
+          |> Canvas.put_text(row + 3, col + 2, "in band")
+          |> Canvas.put_text(row + 3, col + 13, in_text, in_style)
+          |> Canvas.put_text(row + 4, col + 2, "peak")
+          |> Canvas.put_text(row + 4, col + 13, fmt_mw(s.peak_kw), [:bright])
+      end
     end
   end
 
-  defp loops_panel(canvas, {row, col, w, _h} = rect, %{loops: loops} = data, history) do
-    canvas = Canvas.box(canvas, rect, title: "LOOPS", style: [:green])
+  defp in_band_score(ratio) do
+    text = "#{round(ratio * 100)}%"
 
-    head = "     SG °C    bar   steam kg/m      gen"
-
-    canvas =
-      canvas
-      |> Canvas.put_text(row + 1, col + 2, head, [:cyan])
-      |> Canvas.put_text(row, col + w - 22, " bar ", [:green])
-      |> Canvas.put_text(row, col + w - 17, Canvas.sparkline(history.sg_pressure, 14), [:green])
-
-    loops
-    |> Enum.with_index()
-    |> Enum.reduce(canvas, fn {l, i}, acc ->
-      {mark, mark_style, service?} = loop_state_mark(data, l.loop)
-
-      grid =
-        case {service?, l.connected} do
-          {false, _} -> "out of service"
-          {_, true} -> "⚡ #{fmt_mw(l.gen_kw)} #{fmt(l.gen_hz, "Hz", 1)}"
-          {_, false} -> "off grid"
-          {_, :err} -> "──"
-        end
-
-      line =
-        " #{circled(l.loop)}  #{fmt(l.sg_temp, "", 1)}  #{fmt(l.sg_pressure, "", 1)}   " <>
-          "#{fmt(l.outlet, "", 0)}          #{grid}"
-
-      acc
-      |> Canvas.put_text(row + 2 + i, col + 2, line, if(service?, do: [], else: [:faint]))
-      |> Canvas.put_text(row + 2 + i, col + 3 + String.length(" #{circled(l.loop)}"), mark, mark_style)
-      |> loop_boost_tag(row + 2 + i, col + 2 + String.length(line) + 2, w - String.length(line) - 6, data, l.loop)
-    end)
+    cond do
+      ratio >= 0.95 -> {text, [:green, :bright]}
+      ratio >= 0.80 -> {text, []}
+      true -> {text, [:yellow, :bright]}
+    end
   end
 
   # Intended vs. actual loop state, from the plant-wide intent registry
   # and the loop lists the operators actually hold:
-  #   ✓ in service · × out of service · ~ operators still syncing
+  #   ✓ in service · × out of service · ~ starting up or still syncing
   defp loop_state_mark(%{loop_state: ls}, loop) do
     intent = Map.get(ls.intents, loop)
 
@@ -1118,52 +1603,18 @@ defmodule AutoNuke.Tui.Dashboard do
       {nil, _} -> {" ", [], true}
       {:active, []} -> {"✓", [:green], true}
       {:active, m} -> if Enum.all?(m), do: {"✓", [:green], true}, else: {"~", [:yellow, :bright], true}
+      {:starting, _} -> {"~", [:yellow, :bright], true}
       {:stopped, m} -> if Enum.any?(m), do: {"~", [:yellow, :bright], true}, else: {"×", [:yellow], false}
     end
   end
 
   defp loop_state_mark(_data, _loop), do: {" ", [], true}
 
-  defp loop_boost_tag(canvas, r, start, budget, data, loop) do
-    case overrides_for(data, "SecondaryFill L#{loop}") do
-      [] -> canvas
-      _ when budget < 7 -> canvas
-      _ -> Canvas.put_text(canvas, r, start, "⚙ boost", [:yellow, :bright])
-    end
-  end
-
   # All active override/boost descriptions for one operator label.
   defp overrides_for(data, op) do
     Map.get(data, :overrides, [])
     |> Enum.filter(&(&1.op == op))
     |> Enum.map(& &1.desc)
-  end
-
-  defp condenser_panel(canvas, {row, col, _w, _h} = rect, %{condenser: c} = data) do
-    fill_line = "Fill #{fmt(c.fill, "%", 1)}   Temp #{fmt(c.temp, "°C", 1)}"
-    # Vacuum reads as a 0-1 fraction (0.998 = 99.8%).
-    vac_line = "Vacuum #{fmt(ratio_percent(c.vacuum), "%", 1)}   pump #{onoff(c.vac_active)}"
-
-    canvas
-    |> Canvas.box(rect, title: "CONDENSER / VACUUM", style: [:green])
-    |> Canvas.put_text(row + 1, col + 2, fill_line)
-    |> boost_tag(row + 1, col + 4 + String.length(fill_line), data, "CondenserFill", "fill boost")
-    |> Canvas.put_text(row + 2, col + 2, vac_line)
-    |> boost_tag(
-      row + 2,
-      col + 4 + String.length(vac_line),
-      data,
-      "CondenserCooling",
-      "cooling boost"
-    )
-    |> Canvas.put_text(row + 3, col + 2, "Retention tank #{fmt(c.retention, "%", 1)}")
-  end
-
-  defp boost_tag(canvas, r, start, data, op, label) do
-    case overrides_for(data, op) do
-      [] -> canvas
-      _ -> Canvas.put_text(canvas, r, start, "⚙ #{label}", [:yellow, :bright])
-    end
   end
 
   defp operators_panel(canvas, {row, col, w, _h} = rect, %{operators: operators} = data) do
@@ -1193,14 +1644,24 @@ defmodule AutoNuke.Tui.Dashboard do
 
   defp tanks_panel(canvas, {row, col, w, h} = rect, %{tanks: tanks}) do
     canvas = Canvas.box(canvas, rect, title: "TANKS %", style: [:green])
+    bw = max(w - 22, 4)
 
     tanks
     |> Enum.take(max(h - 2, 0))
     |> Enum.with_index()
     |> Enum.reduce(canvas, fn {{label, fill}, i}, acc ->
+      style =
+        case fill do
+          f when is_number(f) and f < 15 -> [:red, :bright]
+          f when is_number(f) and f < 30 -> [:yellow]
+          f when is_number(f) -> [:green]
+          _ -> [:faint]
+        end
+
       acc
       |> Canvas.put_text(row + 1 + i, col + 2, label)
-      |> Canvas.put_text(row + 1 + i, col + w - 7, fmt(fill, "", 1))
+      |> Canvas.put_text(row + 1 + i, col + 15, Canvas.bar(fill, 100, bw), style)
+      |> Canvas.put_text(row + 1 + i, col + 15 + bw + 1, String.pad_leading(fmt(fill, "", 1), 5))
     end)
   end
 

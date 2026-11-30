@@ -367,7 +367,10 @@ defmodule AutoNuke.Operator.SteamFlow do
     state =
       %State{
         state
-        | demand_tracker: state.demand_tracker |> DemandTracker.tick(supply_kw)
+        | demand_tracker:
+            state.demand_tracker
+            |> DemandTracker.tick(supply_kw)
+            |> maybe_log_situation(state.target_override)
       }
       |> maybe_expire_override()
       |> maybe_expire_boost_mode()
@@ -384,6 +387,10 @@ defmodule AutoNuke.Operator.SteamFlow do
     end
     |> then(fn %State{} = s -> {:noreply, s} end)
   end
+
+  # The budget only steers us without an override, so only report it then.
+  defp maybe_log_situation(tracker, nil = _override), do: DemandTracker.log_situation(tracker)
+  defp maybe_log_situation(tracker, _override), do: tracker
 
   # Keep our loop list consistent with the plant-wide intent — a loop
   # taken out of service through another operator must not keep its MSCV

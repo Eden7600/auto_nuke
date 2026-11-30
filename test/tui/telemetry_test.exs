@@ -265,7 +265,7 @@ defmodule AutoNuke.Tui.TelemetryTest do
       end)
     end
 
-    defp rendered(state, size \\ {110, 34}) do
+    defp rendered(state, size \\ {170, 45}) do
       state
       |> Dashboard.render(size)
       |> Canvas.to_iodata()
@@ -298,8 +298,8 @@ defmodule AutoNuke.Tui.TelemetryTest do
 
       frame = rendered(state)
       assert frame =~ "DEMAND"
-      assert frame =~ "Hour 40%"
-      assert frame =~ "supplied 60.00 MWh of 150.00 MWh"
+      assert frame =~ "40%"
+      assert frame =~ "60.00 MWh of 150.00 MWh"
       assert frame =~ "proj 102%"
       assert frame =~ "target 105%"
       assert frame =~ "MSCV 28+28+27"
@@ -311,7 +311,7 @@ defmodule AutoNuke.Tui.TelemetryTest do
       assert rendered(Dashboard.init([])) =~ "SteamFlow operator not running"
     end
 
-    test "loops panel shows intended vs. actual loop state" do
+    test "plant schematic shows intended vs. actual loop state" do
       state = Dashboard.init([])
 
       data = %{
@@ -344,7 +344,7 @@ defmodule AutoNuke.Tui.TelemetryTest do
       }
 
       {:ok, state} = Dashboard.update({:tui_data, data}, state)
-      assert rendered(state) =~ "→ 320.0 ⚙"
+      assert rendered(state) =~ "→ 320.0 °C ⚙"
     end
 
     test "health panel lists issues in red, or all-clear" do

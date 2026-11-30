@@ -190,14 +190,6 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
     steam = SteamGen.get_outlet(steam_gen)
     pressure = SteamGen.get_pressure(steam_gen)
 
-    {steam_bypass, steam_axis} =
-      step_axis(
-        turbine.steam_axis,
-        steam,
-        turbine.min_steam
-      )
-      |> maybe_unstep_steam(steam - turbine.min_steam, turbine)
-
     {pressure_bypass, pressure_axis} =
       step_axis(
         turbine.pressure_axis,
@@ -214,10 +206,32 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
         end
       end)
 
+    # Steam is heat-limited: the game moves heat into the SG and boils off
+    # what it can (GeneradorVaporTermodinamica.cs:48-66; on Advanced outflow
+    # is even capped in proportion to SG pressure, DIF.cs:3183).  Opening the
+    # bypass can't make steam the core isn't supplying — it only drains the
+    # SG's pressure.  Only above @max_pressure is steam actually being held
+    # back (the same line max_power_level/2 counts "excess" from).  Below
+    # it, the min-steam loop used to wind to 100% whenever the core made
+    # less than min steam (low power, a trip, a restart), then get yanked
+    # back.  So it defers: parked on the pressure loop's value, following
+    # it smoothly, and only acts once there's pressure to release.
+    deferred? = pressure <= @max_pressure
+
+    {steam_bypass, steam_axis} =
+      if deferred? do
+        {pressure_bypass,
+         ControlAxis.clamp(turbine.steam_axis, bypass_to_axis(pressure_bypass), pressure_bypass)}
+      else
+        step_axis(turbine.steam_axis, steam, turbine.min_steam)
+        |> maybe_unstep_steam(steam - turbine.min_steam, turbine)
+      end
+
     old = turbine.bypass
 
     {new, reason} =
       cond do
+        deferred? -> {pressure_bypass, "max pressure (#{round(pressure)} bar, min steam deferred)"}
         steam_bypass > pressure_bypass -> {steam_bypass, "min steam"}
         pressure_bypass > steam_bypass -> {pressure_bypass, "max pressure"}
         true -> {pressure_bypass, "both concerns"}

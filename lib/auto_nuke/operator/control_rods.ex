@@ -5,20 +5,68 @@ defmodule AutoNuke.Operator.ControlRods do
 
   defmodule State do
     @enforce_keys [:banks, :target, :axis, :mode, :last_temp, :last_rods, :temp_history]
-    defstruct(@enforce_keys)
+    defstruct(@enforce_keys ++ [governed: false, advanced?: false, profile: nil])
   end
 
   alias AutoNuke.ControlAxis
   alias AutoNuke.API
+  alias AutoNuke.CoreModel
   alias AutoNuke.Smoother
   alias AutoNuke.Tolerance
+
+  # Gain scheduling — the main defence against rod hunting.
+  #
+  # In the game, a 1% rod move changes the fission rate (CORE_FACTOR) by
+  # an amount proportional to the chemistry multiplier B·X·I: boron
+  # (1 − ppm/3500), xenon and iodine (CoreModel.plant_gain/4, game
+  # CMotorReactor.cs:2490-2495). That multiplier swings ~5x between 1000
+  # and 3000 ppm and drops further as xenon builds, so a PID with fixed
+  # gains is too hot at low boron (overshoot → hunt) and too sluggish at
+  # high boron. Each tick the gains are rescaled by gain_ref / gain_now,
+  # keeping the loop's effective gain where it was tuned.
+  #
+  # Profiles are {kp, ki, gain the kp/ki were tuned at}. The boron profile
+  # was tuned on the boron-heavy plant around 3000 ppm with little xenon.
+  @boron_profile {0.05, 0.005, 1.0 - 3000 / 3500}
+  @no_boron_profile {0.0005, 0.00005, 1.0}
+  # Never rescale beyond this factor either way (guards a near-zero gain
+  # — e.g. boron near 3500 — from producing absurd gains).
+  @max_gain_scale 10.0
 
   @log_prefix "[#{inspect(__MODULE__)}] " |> String.replace("AutoNuke.Operator.", "")
   @core API.Vessels.core_vessel()
   @all_banks 1..9
 
-  # Rods take time to move.  Try to keep our ordered rod height within 1% of actual.
-  @rods_clamping 1.0
+  # Rods take time to move.  Try to keep our ordered rod height close to
+  # actual.  Measured rod slew is ~2.2%/tick when orders run ahead
+  # (tui.log 6+23:57), so 2.5 lets the rods use their real speed where
+  # 1.0 was silently halving it.
+  @rods_clamping 2.5
+
+  # Slew governor: the hard ceiling on how fast core temperature may
+  # rise or fall.  Chasing a distant target (or a boron transient) the
+  # PID will happily leave the core slewing hard and then fight the
+  # overshoot.  The governor steps in first: past the cap, rod moves
+  # that would speed the slew up are refused and the excess is braked
+  # out, never more than @rods_clamping per tick (ordering faster than
+  # the rods physically move is wasted anyway).  Two triggers:
+  #
+  #   * Temperature rate over ±@max_temp_rate °C/tick, braked at
+  #     @rate_brake_gain rod-% per °C/tick of excess.  This is the
+  #     everyday limit: the 6+23:54–58 boron swing slewed ~2.7°C/tick.
+  #   * CORE_STATE_CRITICALITY over ±@max_reactivity — despite the name
+  #     it is not reactivity: the game computes it as a 20-sample average
+  #     of core-temperature change, clamped ±5 and pinned at -5 before
+  #     critical mass (CMotorReactor.cs:3933). It never left ±1 during
+  #     that same 50°C swing, so it serves only as a smoothed-rate
+  #     backstop, braked at @brake_gain rod-% per unit. (The true fission
+  #     rate is CORE_FACTOR — see AutoNuke.CoreModel.)
+  #
+  # Not Tolerance-scaled: this is a safety limit, not command comfort.
+  @max_temp_rate 0.5
+  @rate_brake_gain 2.0
+  @max_reactivity 1.0
+  @brake_gain 1.0
 
   # Command gating, all scaled by the global Tolerance mode (:exact
   # zeroes them — hunt freely): a 1°C variance is harmless (and the game
@@ -71,12 +119,13 @@ defmodule AutoNuke.Operator.ControlRods do
 
     temp = get_verified_core_temp([])
     target = target || temp
-    boron? = using_boron?()
+    profile = if using_boron?(), do: @boron_profile, else: @no_boron_profile
+    {kp, ki, _gain_ref} = profile
 
     axis =
       ControlAxis.new(
-        kp: if(boron?, do: 0.05, else: 0.0005),
-        ki: if(boron?, do: 0.005, else: 0.00005),
+        kp: kp,
+        ki: ki,
         deadzone: @deadzone,
         to_value_fn: &Function.identity/1,
         offset: rods |> rods_to_axis(),
@@ -91,7 +140,9 @@ defmodule AutoNuke.Operator.ControlRods do
         mode: mode,
         last_temp: temp,
         last_rods: rods,
-        temp_history: Smoother.new(@temp_history_size) |> Smoother.add(temp)
+        temp_history: Smoother.new(@temp_history_size) |> Smoother.add(temp),
+        advanced?: API.Misc.advanced?(),
+        profile: profile
       }
 
     PubSub.subscribe(self(), :ticker)
@@ -193,29 +244,43 @@ defmodule AutoNuke.Operator.ControlRods do
         :direct -> current_temp
       end
 
-    axis = %ControlAxis{state.axis | deadzone: Tolerance.deadzone(@deadzone)}
+    %ControlAxis{} = axis = state.axis
+    {kp, ki} = scheduled_gains(state.profile, current_plant_gain(state.advanced?))
 
-    case ControlAxis.step(axis, state.target, measurement) do
-      {:changed, axis, new, _old} -> {new, axis}
-      {:unchanged, axis, old} -> {old, axis}
-    end
-    |> then(fn {value, %ControlAxis{} = axis} ->
-      new_rods = axis_to_rods(value, Enum.count(state.banks))
-      {applied_rods, changes} = gate_rod_command(state, measurement, new_rods)
+    axis =
+      %ControlAxis{axis | deadzone: Tolerance.deadzone(@deadzone)}
+      |> ControlAxis.set_gains(kp, ki)
 
-      changes
-      |> log_rod_changes(current_temp, state.target)
-      |> set_bank_rods()
+    {value, axis} =
+      case ControlAxis.step(axis, state.target, measurement) do
+        {:changed, axis, new, _old} -> {new, axis}
+        {:unchanged, axis, old} -> {old, axis}
+      end
 
-      {:noreply,
-       %State{
-         state
-         | axis: maybe_clamp(axis, state.banks, applied_rods),
-           last_temp: current_temp,
-           last_rods: applied_rods,
-           temp_history: history
-       }}
-    end)
+    {value, axis, over_cap?, governed?} = govern_slew(state, history, value, axis)
+
+    new_rods = axis_to_rods(value, Enum.count(state.banks))
+
+    {applied_rods, changes} =
+      case over_cap? do
+        # Over the cap every move is worth making — never hold one back.
+        true -> {new_rods, calculate_rod_changes(state.banks, state.last_rods, new_rods)}
+        false -> gate_rod_command(state, measurement, new_rods)
+      end
+
+    changes
+    |> log_rod_changes(current_temp, state.target)
+    |> set_bank_rods()
+
+    {:noreply,
+     %State{
+       state
+       | axis: maybe_clamp(axis, state.banks, applied_rods),
+         last_temp: current_temp,
+         last_rods: applied_rods,
+         temp_history: history,
+         governed: governed?
+     }}
   end
 
   # Command gate (Tolerance-scaled; off entirely in :exact mode): near
@@ -239,6 +304,73 @@ defmodule AutoNuke.Operator.ControlRods do
       {new_rods, calculate_rod_changes(state.banks, state.last_rods, new_rods)}
     end
   end
+
+  # Slew governor (see @max_temp_rate above).  Returns
+  # {value, axis, over_cap?, governed?}: `over_cap?` disables command
+  # gating for the tick, `governed?` records an actual intervention.
+  defp govern_slew(%State{banks: []}, _history, value, axis), do: {value, axis, false, false}
+
+  defp govern_slew(%State{} = state, history, value, axis) do
+    reactivity = API.get_float("CORE_STATE_CRITICALITY")
+    temp_rate = Smoother.average_rate(history)
+
+    react_brake = (abs(reactivity) - @max_reactivity) * @brake_gain
+    rate_brake = (abs(temp_rate) - @max_temp_rate) * @rate_brake_gain
+
+    # Whichever trigger asks for the stronger brake sets the direction
+    # and gets named in the log.
+    {excess, rising?, cause} =
+      if rate_brake >= react_brake do
+        {rate_brake, temp_rate > 0,
+         "temperature slewing #{format_temp(temp_rate)}°C/tick past ±#{@max_temp_rate}"}
+      else
+        {react_brake, reactivity > 0,
+         "reactivity #{format_temp(reactivity)} outside ±#{@max_reactivity}"}
+      end
+
+    if excess <= 0 do
+      {value, axis, false, false}
+    else
+      brake = min(excess, @rods_clamping)
+      last_avg = Statistex.average(state.last_rods)
+
+      bound_rods =
+        case rising? do
+          # Heating too fast: rods may only go deeper.
+          true -> (last_avg + brake) |> min(100.0)
+          # Cooling too fast: rods may only come out.
+          false -> (last_avg - brake) |> max(0.0)
+        end
+
+      bound = rods_to_axis(bound_rods)
+
+      case rising? do
+        # The PID correcting harder than the brake asks for passes as-is.
+        true when value <= bound -> {value, axis, true, false}
+        false when value >= bound -> {value, axis, true, false}
+        _ -> {bound, ControlAxis.clamp(axis, bound), true, {true, cause, bound_rods}}
+      end
+    end
+    |> log_governor_transition(state.governed)
+  end
+
+  defp log_governor_transition({value, axis, over?, {true, cause, bound_rods}}, was?) do
+    describe = cause <> " — bracing rods to #{Float.round(bound_rods, 1)}%."
+
+    case was? do
+      false -> Logger.notice(@log_prefix <> "Slew governor engaged: " <> describe)
+      true -> Logger.debug(@log_prefix <> "Slew governor: " <> describe)
+    end
+
+    {value, axis, over?, true}
+  end
+
+  defp log_governor_transition({value, axis, over?, false}, true) do
+    Logger.notice(@log_prefix <> "Slew governor released.")
+    {value, axis, over?, false}
+  end
+
+  defp log_governor_transition(result, false), do: result
 
   def get_core_temp, do: API.Vessels.get_temperature(@core)
 
@@ -372,4 +504,23 @@ defmodule AutoNuke.Operator.ControlRods do
   defp format_temp(temp), do: :erlang.float_to_binary(temp, decimals: 2)
 
   defp using_boron?, do: API.get_float("CHEM_BORON_PPM") > 0.0
+
+  defp current_plant_gain(advanced?) do
+    CoreModel.plant_gain(
+      API.get_float("CHEM_BORON_PPM"),
+      API.get_float("CORE_XENON_CUMULATIVE"),
+      API.get_float("CORE_IODINE_CUMULATIVE"),
+      advanced?
+    )
+  end
+
+  @doc """
+  {kp, ki} for the current plant gain: the profile's tuned gains scaled
+  by tuned_gain / gain_now (see "Gain scheduling" above), bounded to
+  1/@max_gain_scale .. @max_gain_scale.
+  """
+  def scheduled_gains({kp, ki, gain_ref}, gain_now) do
+    scale = (gain_ref / max(gain_now, 1.0e-6)) |> max(1 / @max_gain_scale) |> min(@max_gain_scale)
+    {kp * scale, ki * scale}
+  end
 end

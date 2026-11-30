@@ -2,6 +2,7 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTrackerTest do
   use ExUnit.Case, async: true
   alias AutoNuke.Operator.SteamFlow.DemandTracker, as: DT
   alias AutoNuke.Test.MockAPI, as: API
+  import ExUnit.CaptureLog
 
   describe "new/0" do
     test "assumes we've generated 100% of demand for the current hour (20MW/45min)" do
@@ -268,5 +269,35 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTrackerTest do
     dt = DT.new()
 
     [dt: dt, ts: timestamp]
+  end
+
+  describe "log_situation/1" do
+    # 30 min into the hour, demand 10 MW, but only 2 MWh delivered so far:
+    # the rest of the hour must run well above demand to reach 95%.
+    defp behind_dt do
+      %DT{
+        timestamp: 30,
+        demand_kwh: 10_000,
+        supplied_kwh: 2000,
+        supply_per_second: AutoNuke.Smoother.new(60)
+      }
+    end
+
+    test "warns once when the hour falls behind, not every tick" do
+      API.mock_get("RES_ABSORPTION_CAPACITY_MW", 0, times: :any)
+
+      {dt, log} = with_log(fn -> DT.log_situation(behind_dt()) end)
+      assert log =~ "Behind this hour's energy budget"
+
+      {_dt, log} = with_log(fn -> dt |> DT.log_situation() |> DT.log_situation() end)
+      refute log =~ "Behind"
+    end
+
+    test "target_and_deadzone/1 never logs" do
+      API.mock_get("RES_ABSORPTION_CAPACITY_MW", 0, times: :any)
+
+      log = capture_log(fn -> DT.target_and_deadzone(behind_dt()) end)
+      assert log == ""
+    end
   end
 end

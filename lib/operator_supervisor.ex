@@ -15,6 +15,7 @@ defmodule AutoNuke.OperatorSupervisor do
     AutoNuke.Operator.BoronLevel,
     AutoNuke.Operator.CondenserFill,
     AutoNuke.Operator.CondenserCooling,
+    AutoNuke.Operator.Pressurizer,
     AutoNuke.Operator.EmergencyPower,
     AutoNuke.Operator.ResistorBanks,
     AutoNuke.Operator.XenonGuard

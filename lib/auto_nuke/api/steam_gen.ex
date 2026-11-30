@@ -31,6 +31,10 @@ defmodule AutoNuke.API.SteamGen do
   def get_temperature(%SteamGen{vessel: vessel}), do: API.Vessels.get_temperature(vessel)
   def get_pressure(%SteamGen{vessel: vessel}), do: API.Vessels.get_pressure(vessel)
 
+  # An empty steam generator has no water to read a temperature from —
+  # cooldown checks treat it as already cool.
+  def dry?(%SteamGen{vessel: vessel}), do: API.Vessels.get_fill_volume(vessel) <= 0
+
   def get_vent_open?(%SteamGen{loop: loop}),
     do: API.get_boolean("STEAM_GEN_#{loop - 1}_VENT_SWITCH")
 

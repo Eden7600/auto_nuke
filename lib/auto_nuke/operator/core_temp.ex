@@ -266,7 +266,8 @@ defmodule AutoNuke.Operator.CoreTemp do
 
   defp do_tick(%State{override: nil} = state) do
     future_pressure = get_future_pressure(state.monitored)
-    axis = %ControlAxis{state.axis | deadzone: Tolerance.deadzone(@deadzone)}
+    %ControlAxis{} = axis = state.axis
+    axis = %ControlAxis{axis | deadzone: Tolerance.deadzone(@deadzone)}
 
     case ControlAxis.step(axis, @target_pressure, future_pressure) do
       {:changed, axis, new, old} ->

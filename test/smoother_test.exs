@@ -115,4 +115,26 @@ defmodule AutoNuke.SmootherTest do
     smoother = Smoother.new(5) |> Smoother.add(:rand.uniform())
     assert Smoother.rate_of_change(smoother) == 0
   end
+
+  test "Smoother.average_rate/1 returns per-sample change over the held data" do
+    smoother =
+      Smoother.new(5)
+      |> Smoother.add(100)
+      |> Smoother.add(200)
+      |> Smoother.add(300)
+
+    # 200 over 2 intervals — NOT scaled up to the full window.
+    assert Smoother.average_rate(smoother) == 100
+
+    smoother = smoother |> Smoother.add(400) |> Smoother.add(500)
+    assert Smoother.average_rate(smoother) == 100
+
+    # Rolling: first is now 200, last is 0.
+    smoother = smoother |> Smoother.add(0)
+    assert Smoother.average_rate(smoother) == -50
+  end
+
+  test "Smoother.average_rate/1 with fewer than two values returns zero" do
+    assert Smoother.new(5) |> Smoother.add(42) |> Smoother.average_rate() == 0.0
+  end
 end
