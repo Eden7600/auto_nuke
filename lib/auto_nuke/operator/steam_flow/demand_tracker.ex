@@ -147,7 +147,7 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTracker do
 
     %{
       target: target,
-      deadzone: {upper_deadzone, lower_deadzone},
+      deadzone: {lower_deadzone, upper_deadzone},
       kind: kind,
       pushed: pushed,
       capped_from: capped_from,
