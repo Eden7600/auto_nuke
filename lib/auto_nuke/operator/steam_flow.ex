@@ -93,6 +93,12 @@ defmodule AutoNuke.Operator.SteamFlow do
   # between them.
   @min_steam 5.5 * Turbine.steam_per_level()
 
+  # "Good enough" band: when the supply/demand ratio is already in this
+  # range, hold the controller — no PID step, no re-allocation. Only the
+  # per-turbine pressure/bypass management still runs.
+  @good_enough_min 1.00
+  @good_enough_max 1.05
+
   def start_link(opts \\ []) do
     {loops, opts} = Keyword.pop(opts, :loops, :detect)
     {override, opts} = Keyword.pop(opts, :override)
@@ -176,9 +182,9 @@ defmodule AutoNuke.Operator.SteamFlow do
 
     axis =
       ControlAxis.new(
-        kp: 0.07,
-        ki: 0.007,
-        # kd: 0.015,
+        kp: 0.05,
+        ki: 0.005,
+        kd: 0.0025,
         to_value_fn: &Function.identity/1,
         offset: initial,
         initial_value: initial
@@ -448,7 +454,21 @@ defmodule AutoNuke.Operator.SteamFlow do
     b > 0 and abs(a - b) / b < @demand_change_threshold
   end
 
-  defp tick_power(
+  defp good_enough?(ratio), do: ratio >= @good_enough_min and ratio <= @good_enough_max
+
+  defp tick_power(%State{turbines: turbines} = state, supply_kw, confirmed_demand_change) do
+    ratio = state.demand_tracker |> DemandTracker.current_ratio(supply_kw)
+
+    if good_enough?(ratio) do
+      # Already comfortably meeting demand: hold power levels, but keep
+      # managing per-turbine pressure/bypass.
+      %State{state | turbines: turbines |> distribute_min_steam() |> Enum.map(&Turbine.tick/1)}
+    else
+      do_tick_power(state, supply_kw, confirmed_demand_change)
+    end
+  end
+
+  defp do_tick_power(
          %State{
            axis: %ControlAxis{} = old_axis,
            turbines: old_turbines
