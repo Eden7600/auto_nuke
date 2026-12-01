@@ -4,9 +4,14 @@ defmodule AutoNuke.Operator.ResistorBanks do
 
   Resistor banks burn surplus power, but with them enabled the plant only
   targets 100% of demand — power fed to resistors is power not sold. So:
-  keep them OFF while supply tracks the target, and switch them ON when
-  supply overshoots SteamFlow's current target by a sustained margin.
-  Back OFF once supply is no longer overshooting for a sustained stretch.
+  keep them OFF while supply tracks demand, and switch them ON when
+  supply overshoots 100% of demand by a sustained margin. Back OFF once
+  supply is back at/below 100% of demand for a sustained stretch.
+
+  The trigger is measured against 100% of demand (the supply/demand
+  parity), not SteamFlow's *budget* target — that target shifts with the
+  hour's energy pacing and drops while the plant is ahead, which would
+  otherwise keep the banks stuck on until the hour rolls over.
   Undersupply never enables them — burning power while short only digs
   the hole deeper.
   """
@@ -16,11 +21,15 @@ defmodule AutoNuke.Operator.ResistorBanks do
   require Logger
 
   alias AutoNuke.API
-  alias AutoNuke.Operator.SteamFlow
 
   @log_prefix "[#{inspect(__MODULE__)}] " |> String.replace("AutoNuke.Operator.", "")
 
-  # Enable when supply overshoots the target beyond this. The plant
+  # The supply/demand parity the banks protect: 100% of demand. Deviations
+  # are measured against this fixed reference, not SteamFlow's pacing
+  # target, whose value drifts with the hour's energy budget.
+  @demand_parity 1.0
+
+  # Enable when supply overshoots demand beyond this. The plant
   # gets in trouble at 10% over — act before that, not at it.
   @on_deviation 0.08
   # Disable when it sustains at or below this (the gap is the hysteresis):
@@ -29,9 +38,6 @@ defmodule AutoNuke.Operator.ResistorBanks do
   # Sustain requirements, in this operator's ticks (≈1 game-second each):
   @on_after 3
   @off_after 30
-
-  # Assume this target when SteamFlow isn't running to tell us:
-  @fallback_target 1.0
 
   defmodule State do
     defstruct high: 0, low: 0, hold: false
@@ -89,7 +95,7 @@ defmodule AutoNuke.Operator.ResistorBanks do
     state =
       case supply_ratio() do
         nil -> %State{state | high: 0, low: 0}
-        ratio -> track(state, ratio, ratio - target())
+        ratio -> track(state, ratio, ratio - @demand_parity)
       end
 
     {:noreply, state}
@@ -99,7 +105,7 @@ defmodule AutoNuke.Operator.ResistorBanks do
     state =
       cond do
         deviation > @on_deviation -> %State{state | high: state.high + 1, low: 0}
-        # On target or undersupplying — either way, no place for resistors:
+        # On demand or undersupplying — either way, no place for resistors:
         deviation <= @off_deviation -> %State{state | low: state.low + 1, high: 0}
         # In the hysteresis margin: hold both streaks.
         true -> %State{state | high: 0, low: 0}
@@ -110,31 +116,19 @@ defmodule AutoNuke.Operator.ResistorBanks do
         Logger.warning(
           @log_prefix <>
             "Supply at #{round(ratio * 100)}% of demand, " <>
-            "#{round(deviation * 100)}% over target — enabling resistor banks."
+            "#{round(deviation * 100)}% over — enabling resistor banks."
         )
 
         enable_banks()
         state
 
       state.low == @off_after and enabled?() ->
-        Logger.notice(@log_prefix <> "Supply back on target — disabling resistor banks.")
+        Logger.notice(@log_prefix <> "Supply back on demand — disabling resistor banks.")
         disable_banks()
         state
 
       true ->
         state
-    end
-  end
-
-  # SteamFlow's current target ratio, when it's around to ask.
-  defp target do
-    try do
-      case GenServer.call(SteamFlow, :get_demand_status, 250) do
-        %{target: target} when is_number(target) -> target
-        _ -> @fallback_target
-      end
-    catch
-      :exit, _ -> @fallback_target
     end
   end
 
