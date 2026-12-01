@@ -176,8 +176,8 @@ defmodule AutoNuke.Operator.SteamFlow do
 
     axis =
       ControlAxis.new(
-        kp: 0.03,
-        ki: 0.003,
+        kp: 0.07,
+        ki: 0.007,
         # kd: 0.015,
         to_value_fn: &Function.identity/1,
         offset: initial,
