@@ -33,8 +33,8 @@ defmodule AutoNuke.Operator.SteamFlow do
     # So if we assign a power level to a turbine, we deduct 2 bar pressure.
     # If we take it away, it gains 2 bar.
     @power_cost 2
-    # It's not an exact science, it's just meant 
-    # to avoid taking the highest pressure loop 
+    # It's not an exact science, it's just meant
+    # to avoid taking the highest pressure loop
     # and piling all the power onto it.
 
     @min_power_level Turbine.allowed_power_levels().first
@@ -176,8 +176,8 @@ defmodule AutoNuke.Operator.SteamFlow do
 
     axis =
       ControlAxis.new(
-        kp: 0.3,
-        ki: 0.03,
+        kp: 0.03,
+        ki: 0.003,
         # kd: 0.015,
         to_value_fn: &Function.identity/1,
         offset: initial,
