@@ -82,6 +82,19 @@ defmodule AutoNuke.ControlAxis do
     }
   end
 
+  @doc """
+  Rebase the integral so the *steady-state* output (P term = 0) equals
+  `new_output`. Unlike `clamp/3`, this doesn't subtract the current P term,
+  so the output doesn't creep back up as the error shrinks.
+  """
+  def rebase(%ControlAxis{pidc: %PIDControl{} = pidc} = axis, new_output, new_value \\ nil) do
+    %ControlAxis{
+      axis
+      | pidc: %PIDControl{pidc | i: new_output, d: 0},
+        last_value: new_value || axis.last_value
+    }
+  end
+
   @deprecated "Use ControlAxis.clamp/3 instead."
   def clamp_min(axis, min, new_value \\ nil), do: clamp(axis, min, new_value)
   @deprecated "Use ControlAxis.clamp/3 instead."

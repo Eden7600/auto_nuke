@@ -182,8 +182,8 @@ defmodule AutoNuke.Operator.SteamFlow do
 
     axis =
       ControlAxis.new(
-        kp: 0.06,
-        ki: 0.002,
+        kp: 0.08,
+        ki: 0.004,
         kd: 0.003,
         to_value_fn: &Function.identity/1,
         offset: initial,
@@ -572,7 +572,9 @@ defmodule AutoNuke.Operator.SteamFlow do
         "rebasing total power #{total_power} -> #{ff_total}."
       ])
 
-      ControlAxis.clamp(axis, total_power_to_axis(ff_total, turbine_count))
+      # rebase (not clamp): the integral holds the steady-state power, so the
+      # P term's decay as supply converges doesn't drag the output back up.
+      ControlAxis.rebase(axis, total_power_to_axis(ff_total, turbine_count))
     else
       axis
     end
