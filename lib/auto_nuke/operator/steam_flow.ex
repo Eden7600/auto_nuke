@@ -96,7 +96,7 @@ defmodule AutoNuke.Operator.SteamFlow do
   # "Good enough" band: when the supply/demand ratio is already in this
   # range, hold the controller — no PID step, no re-allocation. Only the
   # per-turbine pressure/bypass management still runs.
-  @good_enough_min 1.00
+  @good_enough_min 0.95
   @good_enough_max 1.05
 
   def start_link(opts \\ []) do
@@ -182,9 +182,9 @@ defmodule AutoNuke.Operator.SteamFlow do
 
     axis =
       ControlAxis.new(
-        kp: 0.05,
-        ki: 0.005,
-        kd: 0.0025,
+        kp: 0.06,
+        ki: 0.002,
+        kd: 0.003,
         to_value_fn: &Function.identity/1,
         offset: initial,
         initial_value: initial

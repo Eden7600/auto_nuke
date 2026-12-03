@@ -13,20 +13,20 @@ defmodule AutoNuke.Operator.SteamFlow.DemandTracker do
 
   @seconds_per_minute AutoNuke.Ticker.seconds_per_minute()
 
-  # Standard mode: 95% to 110%, ideal 105%, no cap.
+  # Standard mode: 90% to 110%, ideal 102.5%, no cap.
   @standard_targets %{
-    min: 0.95,
+    min: 0.90,
     max: 1.10,
-    ideal: 1.05,
+    ideal: 1.025,
     hard_cap: 99999.0
   }
 
-  # With resistors enabled: 95% to 110%, ideal 100%, hard cap target to 102%.
+  # With resistors enabled: 90% to 110%, ideal 100%, hard cap target to 105%.
   @resistor_targets %{
-    min: 0.95,
+    min: 0.90,
     max: 1.10,
     ideal: 1.00,
-    hard_cap: 1.02
+    hard_cap: 1.05
   }
 
   @min_deadzone 0.01
