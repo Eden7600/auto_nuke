@@ -55,7 +55,7 @@ defmodule Mix.Tasks.AutoNuke.Loop.Start do
     end
 
     Startup.start_secondary_circulation([loop])
-    Startup.start_primary_circulation([loop], nil)
+    Startup.start_primary_circulation([loop], Op.PrimaryPumps.startup_speed())
     Startup.start_turbine([loop])
 
     # Start our own temporary SteamFlow for just this loop. It gets a

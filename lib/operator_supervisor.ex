@@ -30,6 +30,8 @@ defmodule AutoNuke.OperatorSupervisor do
   # operators are then added individually or in bulk via start_child. The
   # default `:all` is the classic ./start.sh behaviour.
   def init(opts) when is_list(opts) do
+    seed_loop_intents()
+
     case Keyword.get(opts, :children, :all) do
       :all -> @children
       :none -> []
@@ -38,6 +40,17 @@ defmodule AutoNuke.OperatorSupervisor do
     # the default 3-restarts-in-5s gives up on the first burst. Ride out
     # a stall; still give up on a genuine crash loop.
     |> Supervisor.init(strategy: :one_for_one, max_restarts: 20, max_seconds: 10)
+  end
+
+  # Loops left shut down (isolation valves closed) must not be driven by
+  # the operators. A failure here (game unreachable, no registry) must
+  # never keep the operators from starting.
+  defp seed_loop_intents do
+    AutoNuke.LoopIntent.seed_from_plant()
+  catch
+    kind, reason ->
+      require Logger
+      Logger.warning("Could not seed loop intents from the plant: #{inspect({kind, reason})}")
   end
 
   @doc "Resolved child specs for every operator."

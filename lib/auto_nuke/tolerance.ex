@@ -92,7 +92,7 @@ defmodule AutoNuke.Tolerance do
   def min_power_move do
     case mode() do
       :exact -> 0
-      :normal -> 2
+      :normal -> 1
       :steady -> 3
     end
   end

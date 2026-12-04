@@ -46,6 +46,29 @@ defmodule AutoNuke.LoopIntent do
     :exit, _ -> %{}
   end
 
+  @doc """
+  Records `:stopped` for every loop that has no intent yet and whose
+  isolation valves (1, 2, 3, 5, 6) are all closed — i.e. loops left shut
+  down by a previous shutdown. Operators then leave them alone instead of
+  driving pumps against closed valves. Loops with an explicit intent are
+  never touched. Returns the loops that were marked stopped.
+  """
+  def seed_from_plant(server \\ __MODULE__) do
+    known = intents(server)
+
+    @loops
+    |> Enum.reject(&Map.has_key?(known, &1))
+    |> Enum.filter(&isolated?/1)
+    |> Enum.each(&set_stopped(&1, server))
+    |> then(fn _ -> :ok end)
+  end
+
+  defp isolated?(loop) do
+    loop
+    |> AutoNuke.API.Valves.loop_isolation_valves()
+    |> Enum.all?(&(AutoNuke.API.Valves.get_open_percent(&1) == 0))
+  end
+
   defp set_intent(server, loop, intent) do
     GenServer.call(server, {:set_intent, loop, intent})
   catch

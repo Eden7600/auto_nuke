@@ -33,8 +33,8 @@ defmodule AutoNuke.Operator.SteamFlow do
     # So if we assign a power level to a turbine, we deduct 2 bar pressure.
     # If we take it away, it gains 2 bar.
     @power_cost 2
-    # It's not an exact science, it's just meant 
-    # to avoid taking the highest pressure loop 
+    # It's not an exact science, it's just meant
+    # to avoid taking the highest pressure loop
     # and piling all the power onto it.
 
     @min_power_level Turbine.allowed_power_levels().first
@@ -92,6 +92,12 @@ defmodule AutoNuke.Operator.SteamFlow do
   # Ensure that all turbines produce at least 5.5 power levels' worth of steam
   # between them.
   @min_steam 5.5 * Turbine.steam_per_level()
+
+  # "Good enough" band: when the supply/demand ratio is already in this
+  # range, hold the controller — no PID step, no re-allocation. Only the
+  # per-turbine pressure/bypass management still runs.
+  @good_enough_min 1.0
+  @good_enough_max 1.08
 
   def start_link(opts \\ []) do
     {loops, opts} = Keyword.pop(opts, :loops, :detect)
@@ -176,9 +182,9 @@ defmodule AutoNuke.Operator.SteamFlow do
 
     axis =
       ControlAxis.new(
-        kp: 0.3,
-        ki: 0.03,
-        # kd: 0.015,
+        kp: 0.08,
+        ki: 0.006,
+        kd: 0.004,
         to_value_fn: &Function.identity/1,
         offset: initial,
         initial_value: initial
@@ -241,7 +247,7 @@ defmodule AutoNuke.Operator.SteamFlow do
         {:reply, {:error, :not_active}, state}
 
       [%Turbine{loop: ^loop}] ->
-        {:reply, :ok, %State{state | turbines: rest}}
+        {:reply, :ok, %State{state | turbines: rest, axis: rebase_after_removal(state, rest)}}
     end
   end
 
@@ -420,7 +426,30 @@ defmodule AutoNuke.Operator.SteamFlow do
         Turbine.new(loop)
       end)
 
-    %State{state | turbines: (kept ++ added) |> Enum.sort_by(& &1.loop)}
+    new_turbines = (kept ++ added) |> Enum.sort_by(& &1.loop)
+
+    axis =
+      if dropped == [], do: state.axis, else: rebase_after_removal(state, new_turbines)
+
+    %State{state | turbines: new_turbines, axis: axis}
+  end
+
+  # The axis is a per-turbine average, so simply dropping a turbine would
+  # cut the plant's total power by that turbine's share and leave the PID to
+  # crawl back up. Rebase so the remaining turbines are asked to carry the
+  # plant's previous total (the allocator caps it at what they can deliver).
+  defp rebase_after_removal(%State{axis: axis}, []), do: axis
+
+  defp rebase_after_removal(%State{axis: axis, turbines: old}, rest) do
+    old_total = old |> Enum.sum_by(& &1.power_level)
+
+    new_axis_value =
+      old_total
+      |> total_power_to_axis(Enum.count(rest))
+      |> min(1.0)
+      |> max(-1.0)
+
+    ControlAxis.rebase(axis, new_axis_value)
   end
 
   # How different two demand readings must be to count as a change:
@@ -448,7 +477,45 @@ defmodule AutoNuke.Operator.SteamFlow do
     b > 0 and abs(a - b) / b < @demand_change_threshold
   end
 
+  defp good_enough?(ratio), do: ratio >= @good_enough_min and ratio <= @good_enough_max
+
+  # A zero override means "close everything" (plant shutdown). The PID is
+  # far too slow/gated for that (good-enough band, re-allocation gate), so
+  # drop every turbine straight to the minimum power level.
   defp tick_power(
+         %State{target_override: {{zero, _}, _}, turbines: turbines, axis: axis} = state,
+         _supply_kw,
+         _confirmed_demand_change
+       )
+       when zero == 0 or zero == 0.0 do
+    min_level = @power_levels.first
+
+    turbines =
+      turbines
+      |> Enum.map(fn
+        %Turbine{power_level: ^min_level} = t -> t
+        %Turbine{} = t -> Turbine.set_power_level(t, min_level)
+      end)
+
+    axis =
+      ControlAxis.rebase(axis, total_power_to_axis(min_level * Enum.count(turbines), Enum.count(turbines)))
+
+    %State{state | axis: axis, turbines: turbines |> distribute_min_steam() |> Enum.map(&Turbine.tick/1)}
+  end
+
+  defp tick_power(%State{turbines: turbines} = state, supply_kw, confirmed_demand_change) do
+    ratio = state.demand_tracker |> DemandTracker.current_ratio(supply_kw)
+
+    if good_enough?(ratio) do
+      # Already comfortably meeting demand: hold power levels, but keep
+      # managing per-turbine pressure/bypass.
+      %State{state | turbines: turbines |> distribute_min_steam() |> Enum.map(&Turbine.tick/1)}
+    else
+      do_tick_power(state, supply_kw, confirmed_demand_change)
+    end
+  end
+
+  defp do_tick_power(
          %State{
            axis: %ControlAxis{} = old_axis,
            turbines: old_turbines
@@ -552,7 +619,9 @@ defmodule AutoNuke.Operator.SteamFlow do
         "rebasing total power #{total_power} -> #{ff_total}."
       ])
 
-      ControlAxis.clamp(axis, total_power_to_axis(ff_total, turbine_count))
+      # rebase (not clamp): the integral holds the steady-state power, so the
+      # P term's decay as supply converges doesn't drag the output back up.
+      ControlAxis.rebase(axis, total_power_to_axis(ff_total, turbine_count))
     else
       axis
     end

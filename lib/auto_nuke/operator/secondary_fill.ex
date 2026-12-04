@@ -28,9 +28,9 @@ defmodule AutoNuke.Operator.SecondaryFill do
   @steam_window 10
 
   # Fill level to hold.
-  @fill_target 0.50
-  # Keep fill between 30% and 70%.
-  @fill_limit_min 0.30
+  @fill_target 0.65
+  # Keep fill between 50% and 70%.
+  @fill_limit_min 0.50
   @fill_limit_max 0.70
   # Speed units of trim per unit of fill error, inside the limits and
   # outside them.  In-band the trim is gentle — the feedforward is doing

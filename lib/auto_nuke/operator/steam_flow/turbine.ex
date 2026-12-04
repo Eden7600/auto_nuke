@@ -167,7 +167,7 @@ defmodule AutoNuke.Operator.SteamFlow.Turbine do
 
         steam_level + excess
     end
-    |> limit_power_level(div(capacity, 10), boost_mode, steam_gen.vessel)
+    |> limit_power_level(div(capacity*5, 3), boost_mode, steam_gen.vessel)
   end
 
   defp limit_power_level(power_level, pump_capacity, _, _)
