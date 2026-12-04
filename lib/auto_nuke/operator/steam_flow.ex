@@ -96,8 +96,8 @@ defmodule AutoNuke.Operator.SteamFlow do
   # "Good enough" band: when the supply/demand ratio is already in this
   # range, hold the controller — no PID step, no re-allocation. Only the
   # per-turbine pressure/bypass management still runs.
-  @good_enough_min 0.95
-  @good_enough_max 1.05
+  @good_enough_min 1.0
+  @good_enough_max 1.08
 
   def start_link(opts \\ []) do
     {loops, opts} = Keyword.pop(opts, :loops, :detect)
@@ -183,8 +183,8 @@ defmodule AutoNuke.Operator.SteamFlow do
     axis =
       ControlAxis.new(
         kp: 0.08,
-        ki: 0.004,
-        kd: 0.003,
+        ki: 0.006,
+        kd: 0.004,
         to_value_fn: &Function.identity/1,
         offset: initial,
         initial_value: initial
@@ -455,6 +455,30 @@ defmodule AutoNuke.Operator.SteamFlow do
   end
 
   defp good_enough?(ratio), do: ratio >= @good_enough_min and ratio <= @good_enough_max
+
+  # A zero override means "close everything" (plant shutdown). The PID is
+  # far too slow/gated for that (good-enough band, re-allocation gate), so
+  # drop every turbine straight to the minimum power level.
+  defp tick_power(
+         %State{target_override: {{zero, _}, _}, turbines: turbines, axis: axis} = state,
+         _supply_kw,
+         _confirmed_demand_change
+       )
+       when zero == 0 or zero == 0.0 do
+    min_level = @power_levels.first
+
+    turbines =
+      turbines
+      |> Enum.map(fn
+        %Turbine{power_level: ^min_level} = t -> t
+        %Turbine{} = t -> Turbine.set_power_level(t, min_level)
+      end)
+
+    axis =
+      ControlAxis.rebase(axis, total_power_to_axis(min_level * Enum.count(turbines), Enum.count(turbines)))
+
+    %State{state | axis: axis, turbines: turbines |> distribute_min_steam() |> Enum.map(&Turbine.tick/1)}
+  end
 
   defp tick_power(%State{turbines: turbines} = state, supply_kw, confirmed_demand_change) do
     ratio = state.demand_tracker |> DemandTracker.current_ratio(supply_kw)
