@@ -247,7 +247,7 @@ defmodule AutoNuke.Operator.SteamFlow do
         {:reply, {:error, :not_active}, state}
 
       [%Turbine{loop: ^loop}] ->
-        {:reply, :ok, %State{state | turbines: rest}}
+        {:reply, :ok, %State{state | turbines: rest, axis: rebase_after_removal(state, rest)}}
     end
   end
 
@@ -426,7 +426,30 @@ defmodule AutoNuke.Operator.SteamFlow do
         Turbine.new(loop)
       end)
 
-    %State{state | turbines: (kept ++ added) |> Enum.sort_by(& &1.loop)}
+    new_turbines = (kept ++ added) |> Enum.sort_by(& &1.loop)
+
+    axis =
+      if dropped == [], do: state.axis, else: rebase_after_removal(state, new_turbines)
+
+    %State{state | turbines: new_turbines, axis: axis}
+  end
+
+  # The axis is a per-turbine average, so simply dropping a turbine would
+  # cut the plant's total power by that turbine's share and leave the PID to
+  # crawl back up. Rebase so the remaining turbines are asked to carry the
+  # plant's previous total (the allocator caps it at what they can deliver).
+  defp rebase_after_removal(%State{axis: axis}, []), do: axis
+
+  defp rebase_after_removal(%State{axis: axis, turbines: old}, rest) do
+    old_total = old |> Enum.sum_by(& &1.power_level)
+
+    new_axis_value =
+      old_total
+      |> total_power_to_axis(Enum.count(rest))
+      |> min(1.0)
+      |> max(-1.0)
+
+    ControlAxis.rebase(axis, new_axis_value)
   end
 
   # How different two demand readings must be to count as a change:
