@@ -18,6 +18,7 @@ defmodule AutoNuke.API.Web do
   defp req_new(:default) do
     Req.new(
       base_url: api_url(),
+      inet6: true,
       max_retries: 2,
       retry_delay: fn _ -> 500 end,
       connect_options: [timeout: 500]
@@ -27,6 +28,7 @@ defmodule AutoNuke.API.Web do
   defp req_new(:fast) do
     Req.new(
       base_url: api_url(),
+      inet6: true,
       max_retries: 2,
       retry_delay: fn _ -> 100 end,
       connect_options: [timeout: 100]
@@ -36,6 +38,7 @@ defmodule AutoNuke.API.Web do
   defp req_new(:ping) do
     Req.new(
       base_url: api_url(),
+      inet6: true,
       max_retries: 4,
       retry_delay: fn _ -> 1000 end,
       retry_log_level: false,
@@ -78,10 +81,13 @@ defmodule AutoNuke.API.Web do
     |> Req.get(url: "/", params: [variable: "CORE_TEMP"])
     |> then(fn
       {:ok, %Req.Response{status: 200}} -> :ok
+      {:ok, %Req.Response{status: status}} -> {:error, "HTTP #{status}."}
       {:error, %RTE{reason: :timeout}} -> {:error, "Timeout."}
       {:error, %RTE{reason: :ehostunreach}} -> {:error, "Host is unreachable."}
       {:error, %RTE{reason: :ehostdown}} -> {:error, "Host is down."}
       {:error, %RTE{reason: :econnrefused}} -> {:error, "Connection refused."}
+      {:error, %RTE{reason: reason}} -> {:error, "Transport error: #{inspect(reason)}."}
+      {:error, other} -> {:error, "Request failed: #{inspect(other)}."}
     end)
   end
 end
