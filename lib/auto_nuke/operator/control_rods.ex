@@ -67,6 +67,12 @@ defmodule AutoNuke.Operator.ControlRods do
   @rate_brake_gain 2.0
   @max_reactivity 1.0
   @brake_gain 1.0
+  # The governor's rate limits are tuned for a 3-bay plant.  Fission rate
+  # (and thus the legitimate heating rate) is linear in the number of loaded
+  # bays (CoreModel: particles_i summed over bays), so scale the limits by
+  # the actual bay count — a 9-bay plant heats ~3x faster and must not be
+  # read as a runaway.
+  @tuned_fuel_cells 3
 
   # Command gating, all scaled by the global Tolerance mode (:exact
   # zeroes them — hunt freely): a 1°C variance is harmless (and the game
@@ -311,47 +317,60 @@ defmodule AutoNuke.Operator.ControlRods do
   defp govern_slew(%State{banks: []}, _history, value, axis), do: {value, axis, false, false}
 
   defp govern_slew(%State{} = state, history, value, axis) do
-    reactivity = API.get_float("CORE_STATE_CRITICALITY")
-    temp_rate = Smoother.average_rate(history)
-
-    react_brake = (abs(reactivity) - @max_reactivity) * @brake_gain
-    rate_brake = (abs(temp_rate) - @max_temp_rate) * @rate_brake_gain
-
-    # Whichever trigger asks for the stronger brake sets the direction
-    # and gets named in the log.
-    {excess, rising?, cause} =
-      if rate_brake >= react_brake do
-        {rate_brake, temp_rate > 0,
-         "temperature slewing #{format_temp(temp_rate)}°C/tick past ±#{@max_temp_rate}"}
-      else
-        {react_brake, reactivity > 0,
-         "reactivity #{format_temp(reactivity)} outside ±#{@max_reactivity}"}
-      end
-
-    if excess <= 0 do
+    # During startup (:direct mode) the temperature is being deliberately
+    # ramped by the CoreTemp override, so the slew governor must not fight
+    # it — bracing the rods here only slows the climb and, right after
+    # critical mass, slams them back in and kills the reaction.  Only govern
+    # once the mode flips to :predictive (normal operation).
+    if state.mode == :direct do
       {value, axis, false, false}
     else
-      brake = min(excess, @rods_clamping)
-      last_avg = Statistex.average(state.last_rods)
+      reactivity = API.get_float("CORE_STATE_CRITICALITY")
+      temp_rate = Smoother.average_rate(history)
 
-      bound_rods =
-        case rising? do
-          # Heating too fast: rods may only go deeper.
-          true -> (last_avg + brake) |> min(100.0)
-          # Cooling too fast: rods may only come out.
-          false -> (last_avg - brake) |> max(0.0)
+      scale = fuel_cell_count() / @tuned_fuel_cells
+      max_reactivity = @max_reactivity * scale
+      max_temp_rate = @max_temp_rate * scale
+
+      react_brake = (abs(reactivity) - max_reactivity) * @brake_gain
+      rate_brake = (abs(temp_rate) - max_temp_rate) * @rate_brake_gain
+
+      # Whichever trigger asks for the stronger brake sets the direction
+      # and gets named in the log.
+      {excess, rising?, cause} =
+        if rate_brake >= react_brake do
+          {rate_brake, temp_rate > 0,
+           "temperature slewing #{format_temp(temp_rate)}°C/tick past ±#{format_temp(max_temp_rate)}"}
+        else
+          {react_brake, reactivity > 0,
+           "reactivity #{format_temp(reactivity)} outside ±#{format_temp(max_reactivity)}"}
         end
 
-      bound = rods_to_axis(bound_rods)
+      if excess <= 0 do
+        {value, axis, false, false}
+      else
+        brake = min(excess, @rods_clamping)
+        last_avg = Statistex.average(state.last_rods)
 
-      case rising? do
-        # The PID correcting harder than the brake asks for passes as-is.
-        true when value <= bound -> {value, axis, true, false}
-        false when value >= bound -> {value, axis, true, false}
-        _ -> {bound, ControlAxis.clamp(axis, bound), true, {true, cause, bound_rods}}
+        bound_rods =
+          case rising? do
+            # Heating too fast: rods may only go deeper.
+            true -> (last_avg + brake) |> min(100.0)
+            # Cooling too fast: rods may only come out.
+            false -> (last_avg - brake) |> max(0.0)
+          end
+
+        bound = rods_to_axis(bound_rods)
+
+        case rising? do
+          # The PID correcting harder than the brake asks for passes as-is.
+          true when value <= bound -> {value, axis, true, false}
+          false when value >= bound -> {value, axis, true, false}
+          _ -> {bound, ControlAxis.clamp(axis, bound), true, {true, cause, bound_rods}}
+        end
       end
+      |> log_governor_transition(state.governed)
     end
-    |> log_governor_transition(state.governed)
   end
 
   defp log_governor_transition({value, axis, over?, {true, cause, bound_rods}}, was?) do
@@ -504,6 +523,14 @@ defmodule AutoNuke.Operator.ControlRods do
   defp format_temp(temp), do: :erlang.float_to_binary(temp, decimals: 2)
 
   defp using_boron?, do: API.get_float("CHEM_BORON_PPM") > 0.0
+
+  # Number of loaded fuel bays.  A bay reads exactly 0 while empty or with
+  # its piston up; once loaded it reads the fuel's own temperature, which
+  # never drops below ambient (startup.ex uses the same "not exactly 0" test).
+  defp fuel_cell_count do
+    1..9
+    |> Enum.count(fn bay -> API.get_float("CORE_FUEL_#{bay}_TEMPERATURE") != 0.0 end)
+  end
 
   defp current_plant_gain(advanced?) do
     CoreModel.plant_gain(

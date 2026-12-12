@@ -50,7 +50,7 @@ defmodule Mix.Tasks.AutoNuke.Startup do
   # The reason we don't use 50% is that we'll already have the retention tank
   # process running and targeting 50%, and it might linger around 49%.
 
-  # To get reactor up to temperature, increase 
+  # To get reactor up to temperature, increase
   # the core temperature target by 1°C per second.
   @core_temp_increase 1 / AutoNuke.Ticker.ticks_per_second()
   # Clamp this at 10°C above the current actual temperature.
@@ -164,10 +164,10 @@ defmodule Mix.Tasks.AutoNuke.Startup do
     start_turbine(loops)
 
     {:ok, _} = Op.SteamFlow.start_link(loops: loops, override: {capacity / 3, :mw})
-    send(:core_temp_override, :exit)
 
     connect_to_grid(loops)
     Op.SteamFlow.set_target_override_percent(100)
+    send(:core_temp_override, :exit)
 
     UI.console("ALL")
 
